@@ -31,6 +31,8 @@ interface AppSnapshot {
   sharing_enabled: boolean;
   swap_cmd_ctrl: boolean;
   pairing_pin: string;
+  require_pin: boolean;
+  last_connected_pin: string | null;
   permissions: {
     platform: "macos" | "windows";
     accessibility_granted: boolean;
@@ -56,6 +58,8 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   sharing_enabled: false,
   swap_cmd_ctrl: true,
   pairing_pin: "000000",
+  require_pin: true,
+  last_connected_pin: null,
   permissions: {
     platform: "macos",
     accessibility_granted: false,
@@ -99,6 +103,8 @@ export function App() {
   const [lang, setLang] = useState<Lang>("th");
   const [snapshot, setSnapshot] = useState<AppSnapshot>(FALLBACK_SNAPSHOT);
   const [dragId, setDragId] = useState<string | null>(null);
+  const [canvasW, setCanvasW] = useState<number>(660);
+  const [customPinDraft, setCustomPinDraft] = useState<string>("");
   const [pinInputs, setPinInputs] = useState<Record<string, string>>({});
   const [statusError, setStatusError] = useState<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -108,6 +114,8 @@ export function App() {
     nodeX: number;
     nodeY: number;
     scale: number;
+    offsetX: number;
+    offsetY: number;
   } | null>(null);
 
   const t = strings[lang];
@@ -116,6 +124,7 @@ export function App() {
     try {
       const data = await invoke<AppSnapshot>("get_snapshot");
       setSnapshot(data);
+      setCustomPinDraft((prev) => (prev === "" ? data.pairing_pin : prev));
     } catch {
       // Browser preview fallback when Tauri runtime is not attached
     }
@@ -130,6 +139,18 @@ export function App() {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [dragId]);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      if (el.clientWidth > 0) setCanvasW(el.clientWidth);
+    };
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   async function onToggleSharing() {
     const next = !snapshot.sharing_enabled;
@@ -153,11 +174,37 @@ export function App() {
   }
 
   async function onRotatePin() {
+    setStatusError(null);
     try {
       const pin = await invoke<string>("rotate_pin");
       setSnapshot((prev) => ({ ...prev, pairing_pin: pin }));
-    } catch {
-      // Preview mode
+      setCustomPinDraft(pin);
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
+  async function onSaveCustomPin() {
+    setStatusError(null);
+    try {
+      const pin = await invoke<string>("set_custom_pin", {
+        pin: customPinDraft,
+      });
+      setSnapshot((prev) => ({ ...prev, pairing_pin: pin }));
+      setCustomPinDraft(pin);
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
+  async function onToggleNoPinMode(noPin: boolean) {
+    setStatusError(null);
+    const requirePin = !noPin;
+    setSnapshot((prev) => ({ ...prev, require_pin: requirePin }));
+    try {
+      await invoke("set_require_pin", { require: requirePin });
+    } catch (err) {
+      setStatusError(String(err));
     }
   }
 
@@ -202,30 +249,86 @@ export function App() {
     }
   }
 
-  const canvasW = 680;
+  async function onQuickSnap(
+    node: ScreenNode,
+    side: "left" | "right" | "top" | "bottom"
+  ) {
+    const local = snapshot.screens.find((s) => s.is_local);
+    if (!local) return;
+    let targetX = local.x;
+    let targetY = local.y;
+    if (side === "right") {
+      targetX = local.x + local.width;
+      targetY = local.y + (local.height - node.height) * 0.5;
+    } else if (side === "left") {
+      targetX = local.x - node.width;
+      targetY = local.y + (local.height - node.height) * 0.5;
+    } else if (side === "top") {
+      targetX = local.x + (local.width - node.width) * 0.5;
+      targetY = local.y - node.height;
+    } else {
+      targetX = local.x + (local.width - node.width) * 0.5;
+      targetY = local.y + local.height;
+    }
+    try {
+      const [snappedX, snappedY] = await invoke<[number, number]>(
+        "set_screen_position",
+        {
+          deviceId: node.device_id,
+          x: Math.round(targetX),
+          y: Math.round(targetY),
+          width: node.width,
+          height: node.height,
+        }
+      );
+      setSnapshot((prev) => ({
+        ...prev,
+        screens: prev.screens.map((s) =>
+          s.device_id === node.device_id
+            ? { ...s, x: snappedX, y: snappedY }
+            : s
+        ),
+      }));
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
   const canvasH = 220;
   const pad = 28;
   const screens = snapshot.screens;
+  const remoteScreens = screens.filter((s) => !s.is_local);
 
-  let minX = 0;
-  let minY = 0;
-  let maxX = 1440;
-  let maxY = 900;
-  if (screens.length > 0) {
-    minX = Math.min(...screens.map((s) => s.x));
-    minY = Math.min(...screens.map((s) => s.y));
-    maxX = Math.max(...screens.map((s) => s.x + s.width));
-    maxY = Math.max(...screens.map((s) => s.y + s.height));
+  // Compute viewport transform; lock it while dragging so the canvas never jumps under the pointer
+  let scale: number;
+  let offsetX: number;
+  let offsetY: number;
+
+  if (dragId && dragOriginRef.current) {
+    scale = dragOriginRef.current.scale;
+    offsetX = dragOriginRef.current.offsetX;
+    offsetY = dragOriginRef.current.offsetY;
+  } else {
+    let minX = 0;
+    let minY = 0;
+    let maxX = 1440;
+    let maxY = 900;
+    if (screens.length > 0) {
+      minX = Math.min(...screens.map((s) => s.x));
+      minY = Math.min(...screens.map((s) => s.y));
+      maxX = Math.max(...screens.map((s) => s.x + s.width));
+      maxY = Math.max(...screens.map((s) => s.y + s.height));
+    }
+    const spanW = Math.max(maxX - minX, 1440);
+    const spanH = Math.max(maxY - minY, 900);
+    scale = Math.min(
+      (canvasW - pad * 2) / spanW,
+      (canvasH - pad * 2) / spanH,
+      0.11
+    );
+    offsetX = (canvasW - (maxX - minX) * scale) * 0.5 - minX * scale;
+    offsetY = (canvasH - (maxY - minY) * scale) * 0.5 - minY * scale;
   }
-  const spanW = Math.max(maxX - minX, 1440);
-  const spanH = Math.max(maxY - minY, 900);
-  const scale = Math.min(
-    (canvasW - pad * 2) / spanW,
-    (canvasH - pad * 2) / spanH,
-    0.11
-  );
-  const offsetX = (canvasW - (maxX - minX) * scale) * 0.5 - minX * scale;
-  const offsetY = (canvasH - (maxY - minY) * scale) * 0.5 - minY * scale;
 
   function onPointerDown(
     node: ScreenNode,
@@ -240,6 +343,8 @@ export function App() {
       nodeX: node.x,
       nodeY: node.y,
       scale,
+      offsetX,
+      offsetY,
     };
   }
 
@@ -412,8 +517,27 @@ export function App() {
           })}
         </div>
         <p className="muted" style={{ margin: "6px 0 0" }}>
-          {t.layoutHint}
+          {remoteScreens.length === 0 ? t.layoutEmpty : t.layoutHint}
         </p>
+        {remoteScreens.map((node) => (
+          <div key={`quick-${node.device_id}`} className="quick-bar">
+            <span className="screen-name">{node.device_name}</span>
+            <div className="actions">
+              <button onClick={() => onQuickSnap(node, "left")}>
+                {t.snapLeft}
+              </button>
+              <button onClick={() => onQuickSnap(node, "right")}>
+                {t.snapRight}
+              </button>
+              <button onClick={() => onQuickSnap(node, "top")}>
+                {t.snapTop}
+              </button>
+              <button onClick={() => onQuickSnap(node, "bottom")}>
+                {t.snapBottom}
+              </button>
+            </div>
+          </div>
+        ))}
       </section>
 
       <div className="grid-2">
@@ -422,7 +546,31 @@ export function App() {
             <h2 className="card-title">{t.pairingPin}</h2>
             <button onClick={onRotatePin}>{t.rotatePin}</button>
           </div>
-          <div className="pin-value">{snapshot.pairing_pin}</div>
+          <div className="peer-row" style={{ marginBottom: 8 }}>
+            <input
+              className="pin-input"
+              type="text"
+              maxLength={16}
+              value={customPinDraft}
+              onChange={(e) => setCustomPinDraft(e.target.value)}
+            />
+            <button className="primary" onClick={onSaveCustomPin}>
+              {t.savePin}
+            </button>
+          </div>
+          <label className="checkbox-row" style={{ marginBottom: 6 }}>
+            <input
+              type="checkbox"
+              checked={!snapshot.require_pin}
+              onChange={(e) => onToggleNoPinMode(e.target.checked)}
+            />
+            <span>{t.noPinMode}</span>
+          </label>
+          {snapshot.last_connected_pin && (
+            <div className="muted">
+              {t.lastPin}: <strong>{snapshot.last_connected_pin}</strong>
+            </div>
+          )}
         </section>
 
         <section className="card">
@@ -470,7 +618,7 @@ export function App() {
                           <input
                             className="pin-input"
                             type="text"
-                            maxLength={6}
+                            maxLength={16}
                             placeholder={t.pinPlaceholder}
                             value={pinInputs[peer.device_id] ?? ""}
                             onChange={(e) =>

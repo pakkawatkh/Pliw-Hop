@@ -48,9 +48,12 @@ pub fn sync_edge_nodes(guard: &mut AppState) {
         width: guard.local_bounds.width,
         height: guard.local_bounds.height,
     };
-    let mut next_x = local.width;
+    let mut next_x = local.x + local.width;
     let mut nodes = Vec::new();
     for peer in &peers {
+        if !guard.sessions.contains_key(&peer.device_id) {
+            continue;
+        }
         let w = peer.screen_width as f32;
         let h = peer.screen_height as f32;
         let (x, y) = guard
@@ -58,7 +61,7 @@ pub fn sync_edge_nodes(guard: &mut AppState) {
             .get(&peer.device_id)
             .copied()
             .unwrap_or_else(|| {
-                let pos = (next_x, (local.height - h) * 0.5);
+                let pos = (next_x, local.y + (local.height - h) * 0.5);
                 next_x += w;
                 (pos.0.round(), pos.1.round())
             });
@@ -349,7 +352,11 @@ pub async fn connect_to_peer(
 
     let resp = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
     match resp {
-        Frame::PairResponse { accepted: true, .. } => {}
+        Frame::PairResponse { accepted: true, .. } => {
+            if let Ok(mut guard) = state.lock() {
+                guard.pairing.record_outbound_pin(&pin);
+            }
+        }
         Frame::PairResponse {
             accepted: false,
             reason,

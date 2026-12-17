@@ -10,7 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, ShowCursor, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, SetCursorPos, ShowCursor, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 pub struct WindowsBackend;
@@ -44,6 +45,18 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn primary_display(&self) -> Result<DisplayRect, PlatformError> {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f32;
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f32;
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } as f32;
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } as f32;
+        if vw > 0.0 && vh > 0.0 {
+            return Ok(DisplayRect {
+                x: vx,
+                y: vy,
+                width: vw,
+                height: vh,
+            });
+        }
         let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
         let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
         Ok(DisplayRect {

@@ -104,6 +104,29 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn primary_display(&self) -> Result<DisplayRect, PlatformError> {
+        if let Ok(ids) = CGDisplay::active_displays() {
+            if !ids.is_empty() {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for id in ids {
+                    let b = CGDisplay::new(id).bounds();
+                    min_x = min_x.min(b.origin.x);
+                    min_y = min_y.min(b.origin.y);
+                    max_x = max_x.max(b.origin.x + b.size.width);
+                    max_y = max_y.max(b.origin.y + b.size.height);
+                }
+                if max_x > min_x && max_y > min_y {
+                    return Ok(DisplayRect {
+                        x: min_x as f32,
+                        y: min_y as f32,
+                        width: (max_x - min_x) as f32,
+                        height: (max_y - min_y) as f32,
+                    });
+                }
+            }
+        }
         let display = CGDisplay::main();
         let bounds = display.bounds();
         Ok(DisplayRect {

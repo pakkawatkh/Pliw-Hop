@@ -26,6 +26,8 @@ pub struct AppSnapshot {
     pub sharing_enabled: bool,
     pub swap_cmd_ctrl: bool,
     pub pairing_pin: String,
+    pub require_pin: bool,
+    pub last_connected_pin: Option<String>,
     pub permissions: PermissionStatus,
     pub capture_active: bool,
     pub capture_error: Option<String>,
@@ -47,14 +49,17 @@ fn build_screens(
         device_name: guard.device_name.clone(),
         platform: PlatformKind::current(),
         is_local: true,
-        x: 0.0,
-        y: 0.0,
+        x: local_display.x,
+        y: local_display.y,
         width: local_display.width,
         height: local_display.height,
     });
 
-    let mut next_x = local_display.width;
+    let mut next_x = local_display.x + local_display.width;
     for peer in peers {
+        if !guard.sessions.contains_key(&peer.device_id) {
+            continue;
+        }
         let w = peer.screen_width as f32;
         let h = peer.screen_height as f32;
         let (x, y) = guard
@@ -62,7 +67,7 @@ fn build_screens(
             .get(&peer.device_id)
             .copied()
             .unwrap_or_else(|| {
-                let pos = (next_x, (local_display.height - h) * 0.5);
+                let pos = (next_x, local_display.y + (local_display.height - h) * 0.5);
                 next_x += w;
                 (pos.0.round(), pos.1.round())
             });
@@ -123,6 +128,8 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
         sharing_enabled: guard.sharing_enabled,
         swap_cmd_ctrl: guard.swap_cmd_ctrl,
         pairing_pin: guard.pairing.active_pin.clone(),
+        require_pin: guard.pairing.require_pin,
+        last_connected_pin: guard.pairing.last_connected_pin.clone(),
         permissions,
         capture_active: guard.capture_started,
         capture_error: guard.capture_error.clone(),
@@ -168,6 +175,23 @@ fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, 
 fn rotate_pin(state: State<'_, SharedState>) -> Result<String, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     Ok(guard.pairing.rotate_pin().to_string())
+}
+
+#[tauri::command]
+fn set_custom_pin(state: State<'_, SharedState>, pin: String) -> Result<String, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard
+        .pairing
+        .set_custom_pin(pin)
+        .map(|s| s.to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_require_pin(state: State<'_, SharedState>, require: bool) -> Result<bool, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard.pairing.set_require_pin(require);
+    Ok(guard.pairing.require_pin)
 }
 
 #[tauri::command]
@@ -309,6 +333,8 @@ pub fn run() {
             toggle_sharing,
             set_swap_cmd_ctrl,
             rotate_pin,
+            set_custom_pin,
+            set_require_pin,
             connect_peer,
             disconnect_peer,
             test_hop,
