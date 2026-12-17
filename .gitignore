@@ -1,0 +1,18 @@
+# Rust / Cargo
+/target
+**/target
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# macOS / OS
+.DS_Store
+*.dmg
+*.zip
+*.msi
+*.exe
+.env
+.env.*

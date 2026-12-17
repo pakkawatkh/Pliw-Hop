@@ -1,0 +1,16 @@
+[package]
+name = "pliw-hop-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pliw-hop-protocol = { path = "../pliw-hop-protocol" }
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+mdns-sd = "0.11"
