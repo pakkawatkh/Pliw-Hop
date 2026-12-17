@@ -1,15 +1,15 @@
 mod session;
 
 use pliw_hop_core::{
-    snap_to_anchor, DiscoveredPeer, DiscoveryService, EdgeStateMachine, PairingState, ScreenBounds,
-    ScreenNode, DEFAULT_PORT,
+    snap_to_anchor, ControlOwner, DiscoveredPeer, DiscoveryService, EdgeStateMachine, PairingState,
+    ScreenBounds, ScreenNode, DEFAULT_PORT,
 };
 use pliw_hop_platform::{create_backend, DisplayRect, PermissionStatus};
 use pliw_hop_protocol::PlatformKind;
 use serde::{Deserialize, Serialize};
 use session::{
-    connect_to_peer, ensure_capture_started, spawn_tcp_server, sync_edge_nodes, AppState,
-    SharedState,
+    connect_to_peer, ensure_capture_started, spawn_tcp_server, sync_edge_nodes, trigger_test_hop,
+    AppState, SharedState,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,9 @@ pub struct AppSnapshot {
     pub swap_cmd_ctrl: bool,
     pub pairing_pin: String,
     pub permissions: PermissionStatus,
+    pub capture_active: bool,
+    pub capture_error: Option<String>,
+    pub control_owner: String,
     pub primary_display: Option<DisplayRect>,
     pub discovered_peers: Vec<DiscoveredPeer>,
     pub connected_peer_ids: Vec<String>,
@@ -107,6 +110,10 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
         .unwrap_or_default();
     let connected_peer_ids: Vec<String> = guard.sessions.keys().cloned().collect();
     let screens = build_screens(&guard, local_rect, &discovered_peers);
+    let control_owner = match guard.edge_sm.owner() {
+        ControlOwner::Local => "local".to_string(),
+        ControlOwner::Remote { peer_id, .. } => format!("remote:{peer_id}"),
+    };
 
     Ok(AppSnapshot {
         device_id: guard.device_id.clone(),
@@ -117,11 +124,24 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
         swap_cmd_ctrl: guard.swap_cmd_ctrl,
         pairing_pin: guard.pairing.active_pin.clone(),
         permissions,
+        capture_active: guard.capture_started,
+        capture_error: guard.capture_error.clone(),
+        control_owner,
         primary_display,
         discovered_peers,
         connected_peer_ids,
         screens,
     })
+}
+
+#[tauri::command]
+fn request_permissions(state: State<'_, SharedState>) -> Result<PermissionStatus, String> {
+    let backend = create_backend();
+    let status = backend.request_permissions();
+    if status.accessibility_granted && status.input_monitoring_granted {
+        let _ = ensure_capture_started(Arc::clone(state.inner()));
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -164,7 +184,14 @@ fn disconnect_peer(state: State<'_, SharedState>, device_id: String) -> Result<(
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.sessions.remove(&device_id);
     guard.edge_sm.return_to_local();
+    let backend = create_backend();
+    let _ = backend.set_cursor_locked(false);
     Ok(())
+}
+
+#[tauri::command]
+fn test_hop(state: State<'_, SharedState>, device_id: String) -> Result<(), String> {
+    trigger_test_hop(Arc::clone(state.inner()), device_id)
 }
 
 #[tauri::command]
@@ -203,6 +230,11 @@ pub fn run() {
         });
 
     let backend = create_backend();
+    let perms = backend.check_permissions();
+    if !perms.accessibility_granted || !perms.input_monitoring_granted {
+        let _ = backend.request_permissions();
+    }
+
     let local_display = backend.primary_display().unwrap_or(DisplayRect {
         x: 0.0,
         y: 0.0,
@@ -239,6 +271,7 @@ pub fn run() {
         edge_sm: EdgeStateMachine::new(local_bounds),
         local_bounds,
         capture_started: false,
+        capture_error: None,
     }));
 
     let server_state = Arc::clone(&shared_state);
@@ -272,11 +305,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            request_permissions,
             toggle_sharing,
             set_swap_cmd_ctrl,
             rotate_pin,
             connect_peer,
             disconnect_peer,
+            test_hop,
             set_screen_position,
         ])
         .run(tauri::generate_context!())

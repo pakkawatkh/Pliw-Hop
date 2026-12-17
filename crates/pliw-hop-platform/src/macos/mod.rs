@@ -10,13 +10,17 @@ use std::ffi::c_void;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
     fn CGEventCreateScrollWheelEvent(
@@ -31,6 +35,15 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -51,6 +64,38 @@ impl PlatformBackend for MacOsBackend {
     fn check_permissions(&self) -> PermissionStatus {
         let accessibility_granted = unsafe { AXIsProcessTrusted() };
         let input_monitoring_granted = unsafe { CGPreflightListenEventAccess() };
+        PermissionStatus {
+            platform: PlatformKind::MacOS,
+            accessibility_granted,
+            input_monitoring_granted,
+        }
+    }
+
+    fn request_permissions(&self) -> PermissionStatus {
+        let accessibility_granted = unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            let ok = AXIsProcessTrustedWithOptions(dict);
+            if !dict.is_null() {
+                CFRelease(dict);
+            }
+            ok
+        };
+        let input_monitoring_granted = unsafe {
+            if CGPreflightListenEventAccess() {
+                true
+            } else {
+                CGRequestListenEventAccess()
+            }
+        };
         PermissionStatus {
             platform: PlatformKind::MacOS,
             accessibility_granted,
@@ -97,6 +142,14 @@ impl PlatformBackend for MacOsBackend {
                 "cursor visibility call returned {status}"
             )))
         }
+    }
+
+    fn set_cursor_locked(&self, locked: bool) -> Result<(), PlatformError> {
+        unsafe {
+            CGAssociateMouseAndMouseCursorPosition(!locked);
+        }
+        let _ = self.set_cursor_visible(!locked);
+        Ok(())
     }
 
     fn inject_mouse_move(&self, x: f32, y: f32) -> Result<(), PlatformError> {

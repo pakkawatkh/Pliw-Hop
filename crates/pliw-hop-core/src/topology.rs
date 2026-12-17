@@ -30,11 +30,12 @@ impl ScreenBounds {
 
     pub fn entry_point(&self, from_edge: Edge, ratio: f32) -> (f32, f32) {
         let r = ratio.clamp(0.0, 1.0);
+        let inset = 16.0;
         match from_edge {
-            Edge::Left => (self.x + 2.0, self.y + r * (self.height - 1.0)),
-            Edge::Right => (self.x + self.width - 3.0, self.y + r * (self.height - 1.0)),
-            Edge::Top => (self.x + r * (self.width - 1.0), self.y + 2.0),
-            Edge::Bottom => (self.x + r * (self.width - 1.0), self.y + self.height - 3.0),
+            Edge::Left => (self.x + inset, self.y + r * (self.height - 1.0)),
+            Edge::Right => (self.x + self.width - inset - 1.0, self.y + r * (self.height - 1.0)),
+            Edge::Top => (self.x + r * (self.width - 1.0), self.y + inset),
+            Edge::Bottom => (self.x + r * (self.width - 1.0), self.y + self.height - inset - 1.0),
         }
     }
 }
@@ -133,9 +134,17 @@ impl EdgeStateMachine {
             remote_nodes: Vec::new(),
             owner: ControlOwner::Local,
             last_heartbeat: Instant::now(),
-            edge_threshold_px: 1.0,
-            adjacency_tolerance_px: 4.0,
+            edge_threshold_px: 2.5,
+            adjacency_tolerance_px: 6.0,
         }
+    }
+
+    pub fn force_remote(&mut self, peer_id: String, entered_via: Edge) {
+        self.owner = ControlOwner::Remote {
+            peer_id,
+            entered_via,
+        };
+        self.last_heartbeat = Instant::now();
     }
 
     pub fn set_local_bounds(&mut self, bounds: ScreenBounds) {

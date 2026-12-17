@@ -63,9 +63,11 @@ pub enum CaptureDecision {
 
 pub trait PlatformBackend: Send + Sync {
     fn check_permissions(&self) -> PermissionStatus;
+    fn request_permissions(&self) -> PermissionStatus;
     fn primary_display(&self) -> Result<DisplayRect, PlatformError>;
     fn warp_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
     fn set_cursor_visible(&self, visible: bool) -> Result<(), PlatformError>;
+    fn set_cursor_locked(&self, locked: bool) -> Result<(), PlatformError>;
     fn inject_mouse_move(&self, x: f32, y: f32) -> Result<(), PlatformError>;
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), PlatformError>;
     fn inject_mouse_wheel(&self, dx: f32, dy: f32) -> Result<(), PlatformError>;

@@ -36,6 +36,9 @@ interface AppSnapshot {
     accessibility_granted: boolean;
     input_monitoring_granted: boolean;
   };
+  capture_active: boolean;
+  capture_error: string | null;
+  control_owner: string;
   primary_display: {
     width: number;
     height: number;
@@ -58,6 +61,9 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
     accessibility_granted: false,
     input_monitoring_granted: false,
   },
+  capture_active: false,
+  capture_error: null,
+  control_owner: "local",
   primary_display: { width: 1728, height: 1117 },
   discovered_peers: [],
   connected_peer_ids: [],
@@ -170,6 +176,26 @@ export function App() {
     setStatusError(null);
     try {
       await invoke("disconnect_peer", { deviceId });
+      await refresh();
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
+  async function onRequestPermissions() {
+    setStatusError(null);
+    try {
+      await invoke("request_permissions");
+      await refresh();
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
+  async function onTestHop(deviceId: string) {
+    setStatusError(null);
+    try {
+      await invoke("test_hop", { deviceId });
       await refresh();
     } catch (err) {
       setStatusError(String(err));
@@ -289,13 +315,22 @@ export function App() {
         </div>
       </header>
 
-      {statusError && <div className="card error-text">{statusError}</div>}
+      {(statusError || snapshot.capture_error) && (
+        <div className="card error-text">
+          {statusError ?? snapshot.capture_error}
+        </div>
+      )}
 
       {snapshot.permissions.platform === "macos" && (
         <section className="card">
           <div className="card-header">
             <h2 className="card-title">{t.permissionsTitle}</h2>
-            <button onClick={refresh}>{t.refresh}</button>
+            <div className="actions">
+              <button className="primary" onClick={onRequestPermissions}>
+                {t.requestPermissions}
+              </button>
+              <button onClick={refresh}>{t.refresh}</button>
+            </div>
           </div>
           <div className="grid-2">
             <div>
@@ -324,6 +359,14 @@ export function App() {
                 {snapshot.permissions.input_monitoring_granted
                   ? t.granted
                   : t.missing}
+              </span>
+            </div>
+            <div>
+              {t.captureStatus}:{" "}
+              <span
+                className={snapshot.capture_active ? "badge-ok" : "badge-warn"}
+              >
+                {snapshot.capture_active ? t.captureActive : t.captureInactive}
               </span>
             </div>
           </div>
@@ -408,11 +451,19 @@ export function App() {
                       {isConnected ? (
                         <>
                           <span className="badge-ok">{t.connected}</span>
-                          <button
-                            onClick={() => onDisconnectPeer(peer.device_id)}
-                          >
-                            {t.disconnect}
-                          </button>
+                          <div className="actions">
+                            <button
+                              className="primary"
+                              onClick={() => onTestHop(peer.device_id)}
+                            >
+                              {t.testHop}
+                            </button>
+                            <button
+                              onClick={() => onDisconnectPeer(peer.device_id)}
+                            >
+                              {t.disconnect}
+                            </button>
+                          </div>
                         </>
                       ) : (
                         <>

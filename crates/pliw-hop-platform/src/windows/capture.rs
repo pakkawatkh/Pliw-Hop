@@ -33,10 +33,15 @@ fn current_modifiers() -> Modifiers {
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        // Ignore synthetic/injected mouse events (e.g., from SetCursorPos / SendInput)
+        if (info.flags & 0x01) != 0 {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         if let Some(lock) = HOOK_STATE.get() {
             if let Ok(mut state) = lock.lock() {
-                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                 let msg = wparam.0 as u32;
+                let mut next_pos = None;
                 let ev = match msg {
                     WM_MOUSEMOVE => {
                         let x = info.pt.x;
@@ -45,7 +50,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                             Some((lx, ly)) => ((x - lx) as f32, (y - ly) as f32),
                             None => (0.0, 0.0),
                         };
-                        state.last_pos = Some((x, y));
+                        next_pos = Some((x, y));
                         Some(CapturedEvent::MouseMove {
                             x: x as f32,
                             y: y as f32,
@@ -87,6 +92,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if let Some(captured) = ev {
                     if matches!((state.handler)(captured), CaptureDecision::Suppress) {
                         return LRESULT(1);
+                    }
+                    if let Some(pos) = next_pos {
+                        state.last_pos = Some(pos);
                     }
                 }
             }

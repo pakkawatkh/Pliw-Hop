@@ -39,6 +39,10 @@ impl PlatformBackend for WindowsBackend {
         }
     }
 
+    fn request_permissions(&self) -> PermissionStatus {
+        self.check_permissions()
+    }
+
     fn primary_display(&self) -> Result<DisplayRect, PlatformError> {
         let width = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
         let height = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
@@ -60,6 +64,10 @@ impl PlatformBackend for WindowsBackend {
             ShowCursor(visible);
         }
         Ok(())
+    }
+
+    fn set_cursor_locked(&self, locked: bool) -> Result<(), PlatformError> {
+        self.set_cursor_visible(!locked)
     }
 
     fn inject_mouse_move(&self, x: f32, y: f32) -> Result<(), PlatformError> {
