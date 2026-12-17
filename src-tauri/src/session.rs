@@ -1,3 +1,4 @@
+use crate::config::{save_config, PersistedConfig};
 use pliw_hop_core::{
     hash_pin, read_frame, translate_keycode, write_frame, ControlOwner, DiscoveryService,
     EdgeAction, EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
@@ -8,6 +9,7 @@ use pliw_hop_platform::{
 };
 use pliw_hop_protocol::{Edge, Frame, PlatformKind, PROTOCOL_VERSION};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +21,7 @@ pub struct PeerSession {
 }
 
 pub struct AppState {
+    pub config_path: PathBuf,
     pub device_id: String,
     pub device_name: String,
     pub port: u16,
@@ -32,6 +35,22 @@ pub struct AppState {
     pub local_bounds: ScreenBounds,
     pub capture_started: bool,
     pub capture_error: Option<String>,
+    pub receiving_remote: bool,
+}
+
+impl AppState {
+    pub fn persist(&self) {
+        let cfg = PersistedConfig {
+            device_id: self.device_id.clone(),
+            active_pin: self.pairing.active_pin.clone(),
+            require_pin: self.pairing.require_pin,
+            last_connected_pin: self.pairing.last_connected_pin.clone(),
+            swap_cmd_ctrl: self.swap_cmd_ctrl,
+            peer_positions: self.peer_positions.clone(),
+            trusted_peers: self.pairing.trusted_peers.iter().cloned().collect(),
+        };
+        let _ = save_config(&self.config_path, &cfg);
+    }
 }
 
 pub type SharedState = Arc<Mutex<AppState>>;
@@ -94,7 +113,7 @@ pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
         let Ok(mut guard) = state_cb.lock() else {
             return CaptureDecision::PassThrough;
         };
-        if !guard.sharing_enabled {
+        if !guard.sharing_enabled || guard.receiving_remote {
             return CaptureDecision::PassThrough;
         }
 
@@ -130,6 +149,7 @@ pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
                         if dx.abs() > 0.0 || dy.abs() > 0.0 {
                             let _ = session.tx.send(Frame::MouseMoveDelta { dx, dy });
                         }
+                        let _ = backend.set_cursor_locked(true);
                         CaptureDecision::Suppress
                     } else {
                         guard.edge_sm.return_to_local();
@@ -266,7 +286,12 @@ async fn handle_incoming_connection(
             ..
         } => {
             let mut guard = state.lock().map_err(|e| e.to_string())?;
-            guard.pairing.is_trusted(&device_id) || guard.pairing.authorize(&device_id, &pin_hash)
+            let ok = guard.pairing.is_trusted(&device_id)
+                || guard.pairing.authorize(&device_id, &pin_hash);
+            if ok {
+                guard.persist();
+            }
+            ok
         }
         _ => false,
     };
@@ -355,6 +380,7 @@ pub async fn connect_to_peer(
         Frame::PairResponse { accepted: true, .. } => {
             if let Ok(mut guard) = state.lock() {
                 guard.pairing.record_outbound_pin(&pin);
+                guard.persist();
             }
         }
         Frame::PairResponse {
@@ -432,15 +458,17 @@ async fn register_and_run_session(
                 }
             }
             Frame::EnterScreen { from_edge, ratio } => {
-                let bounds = state
-                    .lock()
-                    .map(|g| g.local_bounds)
-                    .unwrap_or(ScreenBounds {
+                let bounds = if let Ok(mut guard) = state.lock() {
+                    guard.receiving_remote = true;
+                    guard.local_bounds
+                } else {
+                    ScreenBounds {
                         x: 0.0,
                         y: 0.0,
                         width: 1920.0,
                         height: 1080.0,
-                    });
+                    }
+                };
                 remote_cursor = bounds.entry_point(from_edge, ratio);
                 entry_edge = Some(from_edge);
                 entered_at = Some(Instant::now());
@@ -476,6 +504,9 @@ async fn register_and_run_session(
                 if should_return {
                     if let Some(edge) = entry_edge.take() {
                         entered_at = None;
+                        if let Ok(mut guard) = state.lock() {
+                            guard.receiving_remote = false;
+                        }
                         let ratio = match edge {
                             Edge::Left | Edge::Right => {
                                 ((ny - bounds.y) / bounds.height).clamp(0.0, 1.0)
@@ -529,6 +560,7 @@ async fn register_and_run_session(
 
     if let Ok(mut guard) = state.lock() {
         guard.sessions.remove(&peer_id);
+        guard.receiving_remote = false;
         if matches!(
             guard.edge_sm.owner(),
             ControlOwner::Remote { peer_id: active, .. } if active == &peer_id

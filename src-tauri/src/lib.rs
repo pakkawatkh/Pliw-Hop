@@ -1,5 +1,7 @@
+mod config;
 mod session;
 
+use config::{fallback_config_path, load_config};
 use pliw_hop_core::{
     snap_to_anchor, ControlOwner, DiscoveredPeer, DiscoveryService, EdgeStateMachine, PairingState,
     ScreenBounds, ScreenNode, DEFAULT_PORT,
@@ -11,11 +13,11 @@ use session::{
     connect_to_peer, ensure_capture_started, spawn_tcp_server, sync_edge_nodes, trigger_test_hop,
     AppState, SharedState,
 };
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State};
+use tauri::tray::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
@@ -145,7 +147,7 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
 fn request_permissions(state: State<'_, SharedState>) -> Result<PermissionStatus, String> {
     let backend = create_backend();
     let status = backend.request_permissions();
-    if status.accessibility_granted && status.input_monitoring_granted {
+    if status.accessibility_granted {
         let _ = ensure_capture_started(Arc::clone(state.inner()));
     }
     Ok(status)
@@ -168,29 +170,35 @@ fn toggle_sharing(state: State<'_, SharedState>, enabled: bool) -> Result<bool, 
 fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.swap_cmd_ctrl = swap;
+    guard.persist();
     Ok(guard.swap_cmd_ctrl)
 }
 
 #[tauri::command]
 fn rotate_pin(state: State<'_, SharedState>) -> Result<String, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    Ok(guard.pairing.rotate_pin().to_string())
+    let pin = guard.pairing.rotate_pin().to_string();
+    guard.persist();
+    Ok(pin)
 }
 
 #[tauri::command]
 fn set_custom_pin(state: State<'_, SharedState>, pin: String) -> Result<String, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    guard
+    let saved = guard
         .pairing
         .set_custom_pin(pin)
         .map(|s| s.to_string())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    guard.persist();
+    Ok(saved)
 }
 
 #[tauri::command]
 fn set_require_pin(state: State<'_, SharedState>, require: bool) -> Result<bool, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.pairing.set_require_pin(require);
+    guard.persist();
     Ok(guard.pairing.require_pin)
 }
 
@@ -208,6 +216,7 @@ fn disconnect_peer(state: State<'_, SharedState>, device_id: String) -> Result<(
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.sessions.remove(&device_id);
     guard.edge_sm.return_to_local();
+    guard.receiving_remote = false;
     let backend = create_backend();
     let _ = backend.set_cursor_locked(false);
     Ok(())
@@ -238,6 +247,7 @@ fn set_screen_position(
     let snapped = snap_to_anchor(&moving, &anchor);
     guard.peer_positions.insert(device_id, snapped);
     sync_edge_nodes(&mut guard);
+    guard.persist();
     Ok(snapped)
 }
 
@@ -245,7 +255,10 @@ fn set_screen_position(
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let device_id = format!("pliw-hop-{}", std::process::id());
+    let config_path = fallback_config_path();
+    let cfg = load_config(&config_path);
+
+    let device_id = cfg.device_id.clone();
     let device_name = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| match PlatformKind::current() {
@@ -282,26 +295,42 @@ pub fn run() {
     )
     .ok();
 
+    let trusted_peers: HashSet<String> = cfg.trusted_peers.into_iter().collect();
+    let pairing = PairingState {
+        active_pin: cfg.active_pin,
+        require_pin: cfg.require_pin,
+        last_connected_pin: cfg.last_connected_pin,
+        trusted_peers,
+    };
+
     let shared_state: SharedState = Arc::new(Mutex::new(AppState {
+        config_path,
         device_id,
         device_name,
         port: DEFAULT_PORT,
         sharing_enabled: false,
-        swap_cmd_ctrl: true,
-        pairing: PairingState::new(),
-        peer_positions: HashMap::new(),
+        swap_cmd_ctrl: cfg.swap_cmd_ctrl,
+        pairing,
+        peer_positions: cfg.peer_positions,
         discovery,
-        sessions: HashMap::new(),
+        sessions: std::collections::HashMap::new(),
         edge_sm: EdgeStateMachine::new(local_bounds),
         local_bounds,
         capture_started: false,
         capture_error: None,
+        receiving_remote: false,
     }));
 
     let server_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
         .manage(shared_state)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
             spawn_tcp_server(server_state);
 
@@ -312,6 +341,19 @@ pub fn run() {
             let _tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("Pliw Hop")
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: TrayMouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(window) = tray.app_handle().get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
