@@ -207,10 +207,35 @@ button.primary {
 
 .peer-item {
   display: flex;
-  justify-content: space-between;
-  padding: 6px 8px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
+}
+
+.peer-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.pin-input {
+  font: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  width: 112px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.error-text {
+  color: var(--warn);
+  font-size: 12px;
+  margin: 4px 0 0;
 }
 
 .muted {

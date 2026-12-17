@@ -1,3 +1,5 @@
+pub mod capture;
+
 use crate::{DisplayRect, PermissionStatus, PlatformBackend, PlatformError};
 use pliw_hop_protocol::{MouseButton, PlatformKind};
 use std::mem::size_of;

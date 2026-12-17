@@ -41,6 +41,7 @@ interface AppSnapshot {
     height: number;
   } | null;
   discovered_peers: DiscoveredPeer[];
+  connected_peer_ids: string[];
   screens: ScreenNode[];
 }
 
@@ -59,6 +60,7 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   },
   primary_display: { width: 1728, height: 1117 },
   discovered_peers: [],
+  connected_peer_ids: [],
   screens: [
     {
       device_id: "preview",
@@ -91,6 +93,8 @@ export function App() {
   const [lang, setLang] = useState<Lang>("th");
   const [snapshot, setSnapshot] = useState<AppSnapshot>(FALLBACK_SNAPSHOT);
   const [dragId, setDragId] = useState<string | null>(null);
+  const [pinInputs, setPinInputs] = useState<Record<string, string>>({});
+  const [statusError, setStatusError] = useState<string | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dragOriginRef = useRef<{
     pointerX: number;
@@ -113,15 +117,22 @@ export function App() {
 
   useEffect(() => {
     refresh();
-  }, []);
+    const timer = window.setInterval(() => {
+      if (!dragId) {
+        refresh();
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [dragId]);
 
   async function onToggleSharing() {
     const next = !snapshot.sharing_enabled;
-    setSnapshot((prev) => ({ ...prev, sharing_enabled: next }));
+    setStatusError(null);
     try {
       await invoke("toggle_sharing", { enabled: next });
-    } catch {
-      // Preview mode
+      setSnapshot((prev) => ({ ...prev, sharing_enabled: next }));
+    } catch (err) {
+      setStatusError(String(err));
     }
   }
 
@@ -144,7 +155,27 @@ export function App() {
     }
   }
 
-  // Compute proportional viewport scale so all displays render at exact relative physical scale
+  async function onConnectPeer(deviceId: string) {
+    setStatusError(null);
+    const pin = (pinInputs[deviceId] ?? "").trim();
+    try {
+      await invoke("connect_peer", { deviceId, pin });
+      await refresh();
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
+  async function onDisconnectPeer(deviceId: string) {
+    setStatusError(null);
+    try {
+      await invoke("disconnect_peer", { deviceId });
+      await refresh();
+    } catch (err) {
+      setStatusError(String(err));
+    }
+  }
+
   const canvasW = 680;
   const canvasH = 220;
   const pad = 28;
@@ -170,7 +201,10 @@ export function App() {
   const offsetX = (canvasW - (maxX - minX) * scale) * 0.5 - minX * scale;
   const offsetY = (canvasH - (maxY - minY) * scale) * 0.5 - minY * scale;
 
-  function onPointerDown(node: ScreenNode, e: React.PointerEvent<HTMLDivElement>) {
+  function onPointerDown(
+    node: ScreenNode,
+    e: React.PointerEvent<HTMLDivElement>
+  ) {
     if (node.is_local) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragId(node.device_id);
@@ -183,7 +217,10 @@ export function App() {
     };
   }
 
-  function onPointerMove(node: ScreenNode, e: React.PointerEvent<HTMLDivElement>) {
+  function onPointerMove(
+    node: ScreenNode,
+    e: React.PointerEvent<HTMLDivElement>
+  ) {
     if (dragId !== node.device_id || !dragOriginRef.current) return;
     const origin = dragOriginRef.current;
     const dx = (e.clientX - origin.pointerX) / origin.scale;
@@ -251,6 +288,8 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {statusError && <div className="card error-text">{statusError}</div>}
 
       {snapshot.permissions.platform === "macos" && (
         <section className="card">
@@ -352,15 +391,56 @@ export function App() {
             <p className="muted">{t.noDevices}</p>
           ) : (
             <ul className="peer-list">
-              {snapshot.discovered_peers.map((peer) => (
-                <li key={peer.device_id} className="peer-item">
-                  <span>{peer.device_name}</span>
-                  <span className="muted">
-                    {peer.platform} · {peer.screen_width}×{peer.screen_height} ·{" "}
-                    {peer.host}
-                  </span>
-                </li>
-              ))}
+              {snapshot.discovered_peers.map((peer) => {
+                const isConnected = snapshot.connected_peer_ids.includes(
+                  peer.device_id
+                );
+                return (
+                  <li key={peer.device_id} className="peer-item">
+                    <div className="peer-row">
+                      <span>{peer.device_name}</span>
+                      <span className="muted">
+                        {peer.platform} · {peer.screen_width}×
+                        {peer.screen_height}
+                      </span>
+                    </div>
+                    <div className="peer-row">
+                      {isConnected ? (
+                        <>
+                          <span className="badge-ok">{t.connected}</span>
+                          <button
+                            onClick={() => onDisconnectPeer(peer.device_id)}
+                          >
+                            {t.disconnect}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <input
+                            className="pin-input"
+                            type="text"
+                            maxLength={6}
+                            placeholder={t.pinPlaceholder}
+                            value={pinInputs[peer.device_id] ?? ""}
+                            onChange={(e) =>
+                              setPinInputs((prev) => ({
+                                ...prev,
+                                [peer.device_id]: e.target.value,
+                              }))
+                            }
+                          />
+                          <button
+                            className="primary"
+                            onClick={() => onConnectPeer(peer.device_id)}
+                          >
+                            {t.connect}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>

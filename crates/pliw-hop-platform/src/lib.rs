@@ -1,4 +1,4 @@
-use pliw_hop_protocol::{MouseButton, PlatformKind};
+use pliw_hop_protocol::{Modifiers, MouseButton, PlatformKind};
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
@@ -32,6 +32,35 @@ pub struct PermissionStatus {
     pub input_monitoring_granted: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum CapturedEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    MouseButton {
+        button: MouseButton,
+        pressed: bool,
+    },
+    MouseWheel {
+        dx: f32,
+        dy: f32,
+    },
+    Key {
+        keycode: u32,
+        pressed: bool,
+        modifiers: Modifiers,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureDecision {
+    PassThrough,
+    Suppress,
+}
+
 pub trait PlatformBackend: Send + Sync {
     fn check_permissions(&self) -> PermissionStatus;
     fn primary_display(&self) -> Result<DisplayRect, PlatformError>;
@@ -51,6 +80,19 @@ pub fn create_backend() -> Box<dyn PlatformBackend> {
     #[cfg(target_os = "windows")]
     {
         Box::new(windows::WindowsBackend::new())
+    }
+}
+
+pub fn start_input_capture(
+    handler: Box<dyn FnMut(CapturedEvent) -> CaptureDecision + Send>,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture::start_macos_capture(handler)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::capture::start_windows_capture(handler)
     }
 }
 

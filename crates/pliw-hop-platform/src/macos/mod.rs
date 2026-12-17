@@ -1,3 +1,5 @@
+pub mod capture;
+
 use crate::{DisplayRect, PermissionStatus, PlatformBackend, PlatformError};
 use core_graphics::display::{CGDisplay, CGMainDisplayID};
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};

@@ -1,12 +1,18 @@
+mod session;
+
 use pliw_hop_core::{
-    snap_to_anchor, DiscoveredPeer, DiscoveryService, PairingState, ScreenBounds, ScreenNode,
-    DEFAULT_PORT,
+    snap_to_anchor, DiscoveredPeer, DiscoveryService, EdgeStateMachine, PairingState, ScreenBounds,
+    ScreenNode, DEFAULT_PORT,
 };
 use pliw_hop_platform::{create_backend, DisplayRect, PermissionStatus};
 use pliw_hop_protocol::PlatformKind;
 use serde::{Deserialize, Serialize};
+use session::{
+    connect_to_peer, ensure_capture_started, spawn_tcp_server, sync_edge_nodes, AppState,
+    SharedState,
+};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, State};
@@ -23,19 +29,8 @@ pub struct AppSnapshot {
     pub permissions: PermissionStatus,
     pub primary_display: Option<DisplayRect>,
     pub discovered_peers: Vec<DiscoveredPeer>,
+    pub connected_peer_ids: Vec<String>,
     pub screens: Vec<ScreenNode>,
-}
-
-struct AppState {
-    device_id: String,
-    device_name: String,
-    port: u16,
-    sharing_enabled: bool,
-    swap_cmd_ctrl: bool,
-    pairing: PairingState,
-    /// Stored custom (x, y) virtual coordinates per remote device_id
-    peer_positions: HashMap<String, (f32, f32)>,
-    discovery: Option<DiscoveryService>,
 }
 
 fn build_screens(
@@ -84,8 +79,8 @@ fn build_screens(
 }
 
 #[tauri::command]
-fn get_snapshot(state: State<'_, Mutex<AppState>>) -> Result<AppSnapshot, String> {
-    let guard = state.lock().map_err(|e| e.to_string())?;
+fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
     let backend = create_backend();
     let permissions = backend.check_permissions();
     let primary_display = backend.primary_display().ok();
@@ -95,11 +90,22 @@ fn get_snapshot(state: State<'_, Mutex<AppState>>) -> Result<AppSnapshot, String
         width: 1440.0,
         height: 900.0,
     });
+    let local_bounds = ScreenBounds {
+        x: local_rect.x,
+        y: local_rect.y,
+        width: local_rect.width,
+        height: local_rect.height,
+    };
+    guard.local_bounds = local_bounds;
+    guard.edge_sm.set_local_bounds(local_bounds);
+    sync_edge_nodes(&mut guard);
+
     let discovered_peers = guard
         .discovery
         .as_ref()
         .map(|d| d.list_peers())
         .unwrap_or_default();
+    let connected_peer_ids: Vec<String> = guard.sessions.keys().cloned().collect();
     let screens = build_screens(&guard, local_rect, &discovered_peers);
 
     Ok(AppSnapshot {
@@ -113,33 +119,57 @@ fn get_snapshot(state: State<'_, Mutex<AppState>>) -> Result<AppSnapshot, String
         permissions,
         primary_display,
         discovered_peers,
+        connected_peer_ids,
         screens,
     })
 }
 
 #[tauri::command]
-fn toggle_sharing(state: State<'_, Mutex<AppState>>, enabled: bool) -> Result<bool, String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    guard.sharing_enabled = enabled;
-    Ok(guard.sharing_enabled)
+fn toggle_sharing(state: State<'_, SharedState>, enabled: bool) -> Result<bool, String> {
+    {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        guard.sharing_enabled = enabled;
+        sync_edge_nodes(&mut guard);
+    }
+    if enabled {
+        ensure_capture_started(Arc::clone(state.inner()))?;
+    }
+    Ok(enabled)
 }
 
 #[tauri::command]
-fn set_swap_cmd_ctrl(state: State<'_, Mutex<AppState>>, swap: bool) -> Result<bool, String> {
+fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.swap_cmd_ctrl = swap;
     Ok(guard.swap_cmd_ctrl)
 }
 
 #[tauri::command]
-fn rotate_pin(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
+fn rotate_pin(state: State<'_, SharedState>) -> Result<String, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     Ok(guard.pairing.rotate_pin().to_string())
 }
 
 #[tauri::command]
+async fn connect_peer(
+    state: State<'_, SharedState>,
+    device_id: String,
+    pin: String,
+) -> Result<(), String> {
+    connect_to_peer(Arc::clone(state.inner()), device_id, pin).await
+}
+
+#[tauri::command]
+fn disconnect_peer(state: State<'_, SharedState>, device_id: String) -> Result<(), String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard.sessions.remove(&device_id);
+    guard.edge_sm.return_to_local();
+    Ok(())
+}
+
+#[tauri::command]
 fn set_screen_position(
-    state: State<'_, Mutex<AppState>>,
+    state: State<'_, SharedState>,
     device_id: String,
     x: f32,
     y: f32,
@@ -147,19 +177,7 @@ fn set_screen_position(
     height: f32,
 ) -> Result<(f32, f32), String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let backend = create_backend();
-    let local = backend.primary_display().unwrap_or(DisplayRect {
-        x: 0.0,
-        y: 0.0,
-        width: 1440.0,
-        height: 900.0,
-    });
-    let anchor = ScreenBounds {
-        x: 0.0,
-        y: 0.0,
-        width: local.width,
-        height: local.height,
-    };
+    let anchor = guard.local_bounds;
     let moving = ScreenBounds {
         x,
         y,
@@ -168,6 +186,7 @@ fn set_screen_position(
     };
     let snapped = snap_to_anchor(&moving, &anchor);
     guard.peer_positions.insert(device_id, snapped);
+    sync_edge_nodes(&mut guard);
     Ok(snapped)
 }
 
@@ -190,6 +209,12 @@ pub fn run() {
         width: 1440.0,
         height: 900.0,
     });
+    let local_bounds = ScreenBounds {
+        x: local_display.x,
+        y: local_display.y,
+        width: local_display.width,
+        height: local_display.height,
+    };
 
     let discovery = DiscoveryService::start(
         device_id.clone(),
@@ -201,7 +226,7 @@ pub fn run() {
     )
     .ok();
 
-    let app_state = AppState {
+    let shared_state: SharedState = Arc::new(Mutex::new(AppState {
         device_id,
         device_name,
         port: DEFAULT_PORT,
@@ -210,11 +235,19 @@ pub fn run() {
         pairing: PairingState::new(),
         peer_positions: HashMap::new(),
         discovery,
-    };
+        sessions: HashMap::new(),
+        edge_sm: EdgeStateMachine::new(local_bounds),
+        local_bounds,
+        capture_started: false,
+    }));
+
+    let server_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
-        .manage(Mutex::new(app_state))
-        .setup(|app| {
+        .manage(shared_state)
+        .setup(move |app| {
+            spawn_tcp_server(server_state);
+
             let show_item = MenuItem::with_id(app, "show", "Show Pliw Hop", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -242,6 +275,8 @@ pub fn run() {
             toggle_sharing,
             set_swap_cmd_ctrl,
             rotate_pin,
+            connect_peer,
+            disconnect_peer,
             set_screen_position,
         ])
         .run(tauri::generate_context!())
