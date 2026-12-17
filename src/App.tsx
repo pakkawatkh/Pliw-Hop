@@ -1,8 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Lang, strings } from "./i18n";
-
-type Edge = "left" | "right" | "top" | "bottom";
 
 interface DiscoveredPeer {
   device_id: string;
@@ -10,11 +8,19 @@ interface DiscoveredPeer {
   platform: "macos" | "windows";
   host: string;
   port: number;
+  screen_width: number;
+  screen_height: number;
 }
 
-interface PeerPlacement {
-  peer_id: string;
-  edge: Edge;
+interface ScreenNode {
+  device_id: string;
+  device_name: string;
+  platform: "macos" | "windows";
+  is_local: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 interface AppSnapshot {
@@ -35,7 +41,7 @@ interface AppSnapshot {
     height: number;
   } | null;
   discovered_peers: DiscoveredPeer[];
-  placements: PeerPlacement[];
+  screens: ScreenNode[];
 }
 
 const FALLBACK_SNAPSHOT: AppSnapshot = {
@@ -53,12 +59,47 @@ const FALLBACK_SNAPSHOT: AppSnapshot = {
   },
   primary_display: { width: 1728, height: 1117 },
   discovered_peers: [],
-  placements: [],
+  screens: [
+    {
+      device_id: "preview",
+      device_name: "Pliw Mac",
+      platform: "macos",
+      is_local: true,
+      x: 0,
+      y: 0,
+      width: 1728,
+      height: 1117,
+    },
+  ],
 };
+
+function formatAspect(w: number, h: number): string {
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const rw = Math.round(w);
+  const rh = Math.round(h);
+  if (rw <= 0 || rh <= 0) return "";
+  const d = gcd(rw, rh);
+  const aw = rw / d;
+  const ah = rh / d;
+  if (aw <= 32 && ah <= 32) {
+    return `${aw}:${ah}`;
+  }
+  return `${(rw / rh).toFixed(2)}:1`;
+}
 
 export function App() {
   const [lang, setLang] = useState<Lang>("th");
   const [snapshot, setSnapshot] = useState<AppSnapshot>(FALLBACK_SNAPSHOT);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const dragOriginRef = useRef<{
+    pointerX: number;
+    pointerY: number;
+    nodeX: number;
+    nodeY: number;
+    scale: number;
+  } | null>(null);
+
   const t = strings[lang];
 
   async function refresh() {
@@ -103,28 +144,87 @@ export function App() {
     }
   }
 
-  async function onSetPlacement(edge: Edge, peerId: string) {
+  // Compute proportional viewport scale so all displays render at exact relative physical scale
+  const canvasW = 680;
+  const canvasH = 220;
+  const pad = 28;
+  const screens = snapshot.screens;
+
+  let minX = 0;
+  let minY = 0;
+  let maxX = 1440;
+  let maxY = 900;
+  if (screens.length > 0) {
+    minX = Math.min(...screens.map((s) => s.x));
+    minY = Math.min(...screens.map((s) => s.y));
+    maxX = Math.max(...screens.map((s) => s.x + s.width));
+    maxY = Math.max(...screens.map((s) => s.y + s.height));
+  }
+  const spanW = Math.max(maxX - minX, 1440);
+  const spanH = Math.max(maxY - minY, 900);
+  const scale = Math.min(
+    (canvasW - pad * 2) / spanW,
+    (canvasH - pad * 2) / spanH,
+    0.11
+  );
+  const offsetX = (canvasW - (maxX - minX) * scale) * 0.5 - minX * scale;
+  const offsetY = (canvasH - (maxY - minY) * scale) * 0.5 - minY * scale;
+
+  function onPointerDown(node: ScreenNode, e: React.PointerEvent<HTMLDivElement>) {
+    if (node.is_local) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragId(node.device_id);
+    dragOriginRef.current = {
+      pointerX: e.clientX,
+      pointerY: e.clientY,
+      nodeX: node.x,
+      nodeY: node.y,
+      scale,
+    };
+  }
+
+  function onPointerMove(node: ScreenNode, e: React.PointerEvent<HTMLDivElement>) {
+    if (dragId !== node.device_id || !dragOriginRef.current) return;
+    const origin = dragOriginRef.current;
+    const dx = (e.clientX - origin.pointerX) / origin.scale;
+    const dy = (e.clientY - origin.pointerY) / origin.scale;
+    const nextX = Math.round(origin.nodeX + dx);
+    const nextY = Math.round(origin.nodeY + dy);
+    setSnapshot((prev) => ({
+      ...prev,
+      screens: prev.screens.map((s) =>
+        s.device_id === node.device_id ? { ...s, x: nextX, y: nextY } : s
+      ),
+    }));
+  }
+
+  async function onPointerUp(node: ScreenNode) {
+    if (dragId !== node.device_id) return;
+    setDragId(null);
+    dragOriginRef.current = null;
     try {
-      await invoke("set_peer_placement", {
-        edge,
-        peerId: peerId || null,
-      });
-      await refresh();
+      const [snappedX, snappedY] = await invoke<[number, number]>(
+        "set_screen_position",
+        {
+          deviceId: node.device_id,
+          x: node.x,
+          y: node.y,
+          width: node.width,
+          height: node.height,
+        }
+      );
+      setSnapshot((prev) => ({
+        ...prev,
+        screens: prev.screens.map((s) =>
+          s.device_id === node.device_id
+            ? { ...s, x: snappedX, y: snappedY }
+            : s
+        ),
+      }));
     } catch {
       // Preview mode
     }
   }
-
-  function placementFor(edge: Edge): string {
-    return snapshot.placements.find((p) => p.edge === edge)?.peer_id ?? "";
-  }
-
-  const edges: { edge: Edge; label: string; slotClass: string }[] = [
-    { edge: "top", label: t.edgeTop, slotClass: "slot slot-top" },
-    { edge: "left", label: t.edgeLeft, slotClass: "slot slot-left" },
-    { edge: "right", label: t.edgeRight, slotClass: "slot slot-right" },
-    { edge: "bottom", label: t.edgeBottom, slotClass: "slot slot-bottom" },
-  ];
 
   return (
     <main className="app">
@@ -133,7 +233,8 @@ export function App() {
           <div className="title-row">
             <h1>Pliw Hop</h1>
             <span className="muted">
-              {snapshot.platform === "macos" ? "macOS" : "Windows"} · :{snapshot.port}
+              {snapshot.platform === "macos" ? "macOS" : "Windows"} · :
+              {snapshot.port}
             </span>
           </div>
           <p className="subtitle">{t.subtitle}</p>
@@ -193,34 +294,44 @@ export function App() {
       <section className="card">
         <div className="card-header">
           <h2 className="card-title">{t.screenLayout}</h2>
+          <button onClick={refresh}>{t.refresh}</button>
         </div>
-        <div className="layout-grid">
-          {edges.map(({ edge, label, slotClass }) => (
-            <div key={edge} className={slotClass}>
-              <label>{label}</label>
-              <select
-                value={placementFor(edge)}
-                onChange={(e) => onSetPlacement(edge, e.target.value)}
+        <div ref={canvasRef} className="arrangement-canvas">
+          {screens.map((node) => {
+            const left = offsetX + node.x * scale;
+            const top = offsetY + node.y * scale;
+            const width = Math.max(node.width * scale, 84);
+            const height = Math.max(node.height * scale, 56);
+            const isDragging = dragId === node.device_id;
+            return (
+              <div
+                key={node.device_id}
+                className={`screen-box ${node.is_local ? "local" : "remote"}${
+                  isDragging ? " dragging" : ""
+                }`}
+                style={{ left, top, width, height }}
+                onPointerDown={(e) => onPointerDown(node, e)}
+                onPointerMove={(e) => onPointerMove(node, e)}
+                onPointerUp={() => onPointerUp(node)}
               >
-                <option value="">{t.none}</option>
-                {snapshot.discovered_peers.map((peer) => (
-                  <option key={peer.device_id} value={peer.device_id}>
-                    {peer.device_name} ({peer.platform})
-                  </option>
-                ))}
-              </select>
-            </div>
-          ))}
-          <div className="slot-center">
-            <div>{snapshot.device_name}</div>
-            <div className="muted">
-              {t.thisDevice}
-              {snapshot.primary_display
-                ? ` · ${snapshot.primary_display.width}×${snapshot.primary_display.height}`
-                : ""}
-            </div>
-          </div>
+                <div className="screen-name">
+                  {node.device_name}
+                  {node.is_local ? ` (${t.thisDevice})` : ""}
+                </div>
+                <div className="screen-meta">
+                  {Math.round(node.width)}×{Math.round(node.height)} ·{" "}
+                  {formatAspect(node.width, node.height)}
+                </div>
+                <div className="screen-meta">
+                  {node.platform === "macos" ? "macOS" : "Windows"}
+                </div>
+              </div>
+            );
+          })}
         </div>
+        <p className="muted" style={{ margin: "6px 0 0" }}>
+          {t.layoutHint}
+        </p>
       </section>
 
       <div className="grid-2">
@@ -245,7 +356,8 @@ export function App() {
                 <li key={peer.device_id} className="peer-item">
                   <span>{peer.device_name}</span>
                   <span className="muted">
-                    {peer.platform} · {peer.host}
+                    {peer.platform} · {peer.screen_width}×{peer.screen_height} ·{" "}
+                    {peer.host}
                   </span>
                 </li>
               ))}

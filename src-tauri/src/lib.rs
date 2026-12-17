@@ -1,6 +1,9 @@
-use pliw_hop_core::{DiscoveredPeer, DiscoveryService, PairingState, PeerPlacement, DEFAULT_PORT};
+use pliw_hop_core::{
+    snap_to_anchor, DiscoveredPeer, DiscoveryService, PairingState, ScreenBounds, ScreenNode,
+    DEFAULT_PORT,
+};
 use pliw_hop_platform::{create_backend, DisplayRect, PermissionStatus};
-use pliw_hop_protocol::{Edge, PlatformKind};
+use pliw_hop_protocol::PlatformKind;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -20,7 +23,7 @@ pub struct AppSnapshot {
     pub permissions: PermissionStatus,
     pub primary_display: Option<DisplayRect>,
     pub discovered_peers: Vec<DiscoveredPeer>,
-    pub placements: Vec<PeerPlacement>,
+    pub screens: Vec<ScreenNode>,
 }
 
 struct AppState {
@@ -30,8 +33,54 @@ struct AppState {
     sharing_enabled: bool,
     swap_cmd_ctrl: bool,
     pairing: PairingState,
-    placements: HashMap<Edge, String>,
+    /// Stored custom (x, y) virtual coordinates per remote device_id
+    peer_positions: HashMap<String, (f32, f32)>,
     discovery: Option<DiscoveryService>,
+}
+
+fn build_screens(
+    guard: &AppState,
+    local_display: DisplayRect,
+    peers: &[DiscoveredPeer],
+) -> Vec<ScreenNode> {
+    let mut screens = Vec::with_capacity(1 + peers.len());
+    screens.push(ScreenNode {
+        device_id: guard.device_id.clone(),
+        device_name: guard.device_name.clone(),
+        platform: PlatformKind::current(),
+        is_local: true,
+        x: 0.0,
+        y: 0.0,
+        width: local_display.width,
+        height: local_display.height,
+    });
+
+    let mut next_x = local_display.width;
+    for peer in peers {
+        let w = peer.screen_width as f32;
+        let h = peer.screen_height as f32;
+        let (x, y) = guard
+            .peer_positions
+            .get(&peer.device_id)
+            .copied()
+            .unwrap_or_else(|| {
+                let pos = (next_x, (local_display.height - h) * 0.5);
+                next_x += w;
+                (pos.0.round(), pos.1.round())
+            });
+        screens.push(ScreenNode {
+            device_id: peer.device_id.clone(),
+            device_name: peer.device_name.clone(),
+            platform: peer.platform,
+            is_local: false,
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+    }
+
+    screens
 }
 
 #[tauri::command]
@@ -40,19 +89,18 @@ fn get_snapshot(state: State<'_, Mutex<AppState>>) -> Result<AppSnapshot, String
     let backend = create_backend();
     let permissions = backend.check_permissions();
     let primary_display = backend.primary_display().ok();
+    let local_rect = primary_display.unwrap_or(DisplayRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    });
     let discovered_peers = guard
         .discovery
         .as_ref()
         .map(|d| d.list_peers())
         .unwrap_or_default();
-    let placements = guard
-        .placements
-        .iter()
-        .map(|(edge, peer_id)| PeerPlacement {
-            peer_id: peer_id.clone(),
-            edge: *edge,
-        })
-        .collect();
+    let screens = build_screens(&guard, local_rect, &discovered_peers);
 
     Ok(AppSnapshot {
         device_id: guard.device_id.clone(),
@@ -65,7 +113,7 @@ fn get_snapshot(state: State<'_, Mutex<AppState>>) -> Result<AppSnapshot, String
         permissions,
         primary_display,
         discovered_peers,
-        placements,
+        screens,
     })
 }
 
@@ -90,21 +138,37 @@ fn rotate_pin(state: State<'_, Mutex<AppState>>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn set_peer_placement(
+fn set_screen_position(
     state: State<'_, Mutex<AppState>>,
-    edge: Edge,
-    peer_id: Option<String>,
-) -> Result<(), String> {
+    device_id: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> Result<(f32, f32), String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    match peer_id {
-        Some(id) if !id.is_empty() => {
-            guard.placements.insert(edge, id);
-        }
-        _ => {
-            guard.placements.remove(&edge);
-        }
-    }
-    Ok(())
+    let backend = create_backend();
+    let local = backend.primary_display().unwrap_or(DisplayRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    });
+    let anchor = ScreenBounds {
+        x: 0.0,
+        y: 0.0,
+        width: local.width,
+        height: local.height,
+    };
+    let moving = ScreenBounds {
+        x,
+        y,
+        width,
+        height,
+    };
+    let snapped = snap_to_anchor(&moving, &anchor);
+    guard.peer_positions.insert(device_id, snapped);
+    Ok(snapped)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -119,11 +183,21 @@ pub fn run() {
             PlatformKind::Windows => "Pliw PC".to_string(),
         });
 
+    let backend = create_backend();
+    let local_display = backend.primary_display().unwrap_or(DisplayRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1440.0,
+        height: 900.0,
+    });
+
     let discovery = DiscoveryService::start(
         device_id.clone(),
         device_name.clone(),
         PlatformKind::current(),
         DEFAULT_PORT,
+        local_display.width.round() as u32,
+        local_display.height.round() as u32,
     )
     .ok();
 
@@ -134,7 +208,7 @@ pub fn run() {
         sharing_enabled: false,
         swap_cmd_ctrl: true,
         pairing: PairingState::new(),
-        placements: HashMap::new(),
+        peer_positions: HashMap::new(),
         discovery,
     };
 
@@ -168,7 +242,7 @@ pub fn run() {
             toggle_sharing,
             set_swap_cmd_ctrl,
             rotate_pin,
-            set_peer_placement,
+            set_screen_position,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pliw Hop");

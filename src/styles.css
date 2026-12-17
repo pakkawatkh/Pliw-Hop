@@ -2,6 +2,7 @@
   color-scheme: light dark;
   --bg: #f6f7f9;
   --surface: #ffffff;
+  --canvas: #eceff4;
   --border: #d8dee6;
   --text: #14181f;
   --muted: #5a6573;
@@ -15,6 +16,7 @@
   :root {
     --bg: #111318;
     --surface: #181c23;
+    --canvas: #0d1016;
     --border: #2a303c;
     --text: #edf1f7;
     --muted: #9aa4b2;
@@ -36,10 +38,11 @@ body {
   color: var(--text);
   font-size: 13px;
   line-height: 1.45;
+  user-select: none;
 }
 
 .app {
-  max-width: 720px;
+  max-width: 740px;
   margin: 0 auto;
   padding: 16px;
   display: flex;
@@ -78,8 +81,7 @@ h1 {
   gap: 8px;
 }
 
-button,
-select {
+button {
   font: inherit;
   color: var(--text);
   background: var(--surface);
@@ -122,53 +124,59 @@ button.primary {
   gap: 12px;
 }
 
-.layout-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  grid-template-rows: auto auto auto;
-  gap: 8px;
-  align-items: center;
-}
-
-.slot-top {
-  grid-column: 2;
-  grid-row: 1;
-}
-
-.slot-left {
-  grid-column: 1;
-  grid-row: 2;
-}
-
-.slot-center {
-  grid-column: 2;
-  grid-row: 2;
-  border: 2px solid var(--accent);
+.arrangement-canvas {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 10px;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.screen-box {
+  position: absolute;
+  border: 1.5px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
   text-align: center;
+  overflow: hidden;
+}
+
+.screen-box.local {
+  border: 2px solid var(--accent);
+  cursor: default;
+}
+
+.screen-box.remote {
+  cursor: grab;
+}
+
+.screen-box.remote.dragging {
+  cursor: grabbing;
+  border-color: var(--accent);
+  z-index: 10;
+}
+
+.screen-name {
   font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
-.slot-right {
-  grid-column: 3;
-  grid-row: 2;
-}
-
-.slot-bottom {
-  grid-column: 2;
-  grid-row: 3;
-}
-
-.slot label {
-  display: block;
+.screen-meta {
   font-size: 11px;
   color: var(--muted);
-  margin-bottom: 4px;
-}
-
-.slot select {
-  width: 100%;
+  white-space: nowrap;
 }
 
 .pin-value {

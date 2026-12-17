@@ -6,6 +6,8 @@ pub mod transport;
 
 pub use discovery::{DiscoveredPeer, DiscoveryService, SERVICE_TYPE};
 pub use pairing::{generate_pin, hash_pin, verify_pin, PairingState};
-pub use topology::{ControlOwner, EdgeAction, EdgeStateMachine, PeerPlacement, ScreenBounds};
+pub use topology::{
+    snap_to_anchor, ControlOwner, EdgeAction, EdgeStateMachine, ScreenBounds, ScreenNode,
+};
 pub use transfer::{FileTransferReceiver, FileTransferSender, CHUNK_SIZE};
 pub use transport::{read_frame, write_frame, TransportError, DEFAULT_PORT};

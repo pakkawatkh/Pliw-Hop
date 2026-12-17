@@ -20,6 +20,8 @@ pub struct DiscoveredPeer {
     pub platform: PlatformKind,
     pub host: String,
     pub port: u16,
+    pub screen_width: u32,
+    pub screen_height: u32,
 }
 
 pub struct DiscoveryService {
@@ -34,6 +36,8 @@ impl DiscoveryService {
         device_name: String,
         platform: PlatformKind,
         port: u16,
+        screen_width: u32,
+        screen_height: u32,
     ) -> Result<Self, DiscoveryError> {
         let daemon = ServiceDaemon::new().map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
 
@@ -45,6 +49,8 @@ impl DiscoveryService {
         properties.insert("id".to_string(), device_id.clone());
         properties.insert("name".to_string(), device_name.clone());
         properties.insert("os".to_string(), platform_str.to_string());
+        properties.insert("w".to_string(), screen_width.to_string());
+        properties.insert("h".to_string(), screen_height.to_string());
 
         let host_label = format!("{}.local.", device_id.replace('-', ""));
         let service_info = ServiceInfo::new(
@@ -90,6 +96,16 @@ impl DiscoveryService {
                             Some("windows") => PlatformKind::Windows,
                             _ => PlatformKind::MacOS,
                         };
+                        let screen_width = info
+                            .get_property_val_str("w")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1920);
+                        let screen_height = info
+                            .get_property_val_str("h")
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or(1080);
                         let host = info
                             .get_addresses()
                             .iter()
@@ -106,6 +122,8 @@ impl DiscoveryService {
                             platform: os,
                             host,
                             port: info.get_port(),
+                            screen_width,
+                            screen_height,
                         };
                         if let Ok(mut guard) = peers_bg.lock() {
                             guard.insert(id, peer);
