@@ -1,5 +1,5 @@
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use pliw_hop_protocol::PlatformKind;
+use pliw_hop_protocol::{MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,68 @@ pub struct DiscoveredPeer {
     pub port: u16,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub monitors: Vec<MonitorInfo>,
+}
+
+pub fn encode_monitors_txt(monitors: &[MonitorInfo]) -> String {
+    monitors
+        .iter()
+        .map(|m| {
+            format!(
+                "{},{},{},{},{}",
+                m.x,
+                m.y,
+                m.width,
+                m.height,
+                u8::from(m.is_primary)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+pub fn decode_monitors_txt(raw: Option<&str>, fallback_w: u32, fallback_h: u32) -> Vec<MonitorInfo> {
+    let mut out = Vec::new();
+    if let Some(txt) = raw {
+        for (idx, part) in txt.split(';').enumerate() {
+            let fields: Vec<&str> = part.split(',').collect();
+            if fields.len() != 5 {
+                continue;
+            }
+            let (Ok(x), Ok(y), Ok(w), Ok(h), Ok(p)) = (
+                fields[0].parse::<i32>(),
+                fields[1].parse::<i32>(),
+                fields[2].parse::<u32>(),
+                fields[3].parse::<u32>(),
+                fields[4].parse::<u8>(),
+            ) else {
+                continue;
+            };
+            if w > 0 && h > 0 {
+                out.push(MonitorInfo {
+                    id: (idx + 1) as u32,
+                    name: format!("Display {}", idx + 1),
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    is_primary: p != 0,
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(MonitorInfo {
+            id: 1,
+            name: "Display 1".to_string(),
+            x: 0,
+            y: 0,
+            width: fallback_w.max(1),
+            height: fallback_h.max(1),
+            is_primary: true,
+        });
+    }
+    out
 }
 
 pub struct DiscoveryService {
@@ -38,6 +100,7 @@ impl DiscoveryService {
         port: u16,
         screen_width: u32,
         screen_height: u32,
+        monitors: &[MonitorInfo],
     ) -> Result<Self, DiscoveryError> {
         let daemon = ServiceDaemon::new().map_err(|e| DiscoveryError::Mdns(e.to_string()))?;
 
@@ -51,6 +114,9 @@ impl DiscoveryService {
         properties.insert("os".to_string(), platform_str.to_string());
         properties.insert("w".to_string(), screen_width.to_string());
         properties.insert("h".to_string(), screen_height.to_string());
+        if !monitors.is_empty() {
+            properties.insert("m".to_string(), encode_monitors_txt(monitors));
+        }
 
         let host_label = format!("{}.local.", device_id.replace('-', ""));
         let service_info = ServiceInfo::new(
@@ -106,6 +172,11 @@ impl DiscoveryService {
                             .and_then(|s| s.parse::<u32>().ok())
                             .filter(|&v| v > 0)
                             .unwrap_or(1080);
+                        let monitors = decode_monitors_txt(
+                            info.get_property_val_str("m"),
+                            screen_width,
+                            screen_height,
+                        );
                         let host = info
                             .get_addresses()
                             .iter()
@@ -124,6 +195,7 @@ impl DiscoveryService {
                             port: info.get_port(),
                             screen_width,
                             screen_height,
+                            monitors,
                         };
                         if let Ok(mut guard) = peers_bg.lock() {
                             guard.insert(id, peer);
@@ -159,5 +231,37 @@ impl DiscoveryService {
 
     pub fn shutdown(self) {
         let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitors_txt_roundtrips_dual_windows_displays() {
+        let monitors = vec![
+            MonitorInfo {
+                id: 1,
+                name: "Display 1".into(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            },
+            MonitorInfo {
+                id: 2,
+                name: "Display 2".into(),
+                x: 2560,
+                y: 180,
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+            },
+        ];
+        let encoded = encode_monitors_txt(&monitors);
+        let decoded = decode_monitors_txt(Some(&encoded), 4480, 1440);
+        assert_eq!(decoded, monitors);
     }
 }

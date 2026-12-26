@@ -1,4 +1,4 @@
-use pliw_hop_protocol::{Modifiers, MouseButton, PlatformKind};
+use pliw_hop_protocol::{Modifiers, MonitorInfo, MouseButton, PlatformKind};
 use thiserror::Error;
 
 #[cfg(target_os = "macos")]
@@ -65,6 +65,7 @@ pub trait PlatformBackend: Send + Sync {
     fn check_permissions(&self) -> PermissionStatus;
     fn request_permissions(&self) -> PermissionStatus;
     fn primary_display(&self) -> Result<DisplayRect, PlatformError>;
+    fn list_displays(&self) -> Result<Vec<MonitorInfo>, PlatformError>;
     fn warp_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError>;
     fn set_cursor_visible(&self, visible: bool) -> Result<(), PlatformError>;
     fn set_cursor_locked(&self, locked: bool) -> Result<(), PlatformError>;
@@ -121,12 +122,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_reports_valid_primary_display() {
+    fn backend_reports_valid_displays() {
         let backend = create_backend();
         let perms = backend.check_permissions();
         assert_eq!(perms.platform, PlatformKind::current());
         let display = backend.primary_display().expect("primary display");
         assert!(display.width > 0.0);
         assert!(display.height > 0.0);
+        let monitors = backend.list_displays().expect("list displays");
+        assert!(!monitors.is_empty());
+        assert!(monitors.iter().all(|m| m.width > 0 && m.height > 0));
     }
 }

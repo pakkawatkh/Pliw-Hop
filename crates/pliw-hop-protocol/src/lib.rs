@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 
 #[derive(Debug, Error)]
@@ -36,6 +36,18 @@ impl PlatformKind {
             Self::MacOS
         }
     }
+}
+
+/// A single physical display attached to a device in OS virtual desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,6 +97,7 @@ pub enum Frame {
         protocol_version: u16,
         screen_width: u32,
         screen_height: u32,
+        monitors: Vec<MonitorInfo>,
     },
     PairRequest {
         device_id: String,
@@ -177,15 +190,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_mouse_and_edge_frames() {
+    fn roundtrip_mouse_and_multi_monitor_hello_frames() {
         let frames = vec![
             Frame::Hello {
-                device_id: "dev-1".into(),
-                device_name: "MacBook Pro".into(),
-                platform: PlatformKind::MacOS,
+                device_id: "dev-win".into(),
+                device_name: "Windows PC".into(),
+                platform: PlatformKind::Windows,
                 protocol_version: PROTOCOL_VERSION,
-                screen_width: 1728,
-                screen_height: 1117,
+                screen_width: 3840,
+                screen_height: 1080,
+                monitors: vec![
+                    MonitorInfo {
+                        id: 1,
+                        name: "Display 1".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        is_primary: true,
+                    },
+                    MonitorInfo {
+                        id: 2,
+                        name: "Display 2".into(),
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        is_primary: false,
+                    },
+                ],
             },
             Frame::EnterScreen {
                 from_edge: Edge::Left,

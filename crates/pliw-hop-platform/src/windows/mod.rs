@@ -1,8 +1,12 @@
 pub mod capture;
 
 use crate::{DisplayRect, PermissionStatus, PlatformBackend, PlatformError};
-use pliw_hop_protocol::{MouseButton, PlatformKind};
+use pliw_hop_protocol::{MonitorInfo, MouseButton, PlatformKind};
 use std::mem::size_of;
+use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -13,6 +17,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SetCursorPos, ShowCursor, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    if data.0 == 0 {
+        return BOOL(0);
+    }
+    let list = &mut *(data.0 as *mut Vec<MonitorInfo>);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+        let rc = info.rcMonitor;
+        let width = (rc.right - rc.left).max(0) as u32;
+        let height = (rc.bottom - rc.top).max(0) as u32;
+        if width > 0 && height > 0 {
+            let idx = list.len() as u32 + 1;
+            list.push(MonitorInfo {
+                id: idx,
+                name: format!("Display {idx}"),
+                x: rc.left,
+                y: rc.top,
+                width,
+                height,
+                is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+    }
+    BOOL(1)
+}
 
 pub struct WindowsBackend;
 
@@ -65,6 +105,32 @@ impl PlatformBackend for WindowsBackend {
             width,
             height,
         })
+    }
+
+    fn list_displays(&self) -> Result<Vec<MonitorInfo>, PlatformError> {
+        let mut monitors: Vec<MonitorInfo> = Vec::new();
+        let data = LPARAM(&mut monitors as *mut Vec<MonitorInfo> as isize);
+        unsafe {
+            let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_monitor_proc), data);
+        }
+        if monitors.is_empty() {
+            let primary = self.primary_display()?;
+            monitors.push(MonitorInfo {
+                id: 1,
+                name: "Display 1".to_string(),
+                x: primary.x.round() as i32,
+                y: primary.y.round() as i32,
+                width: primary.width.round().max(1.0) as u32,
+                height: primary.height.round().max(1.0) as u32,
+                is_primary: true,
+            });
+        }
+        monitors.sort_by_key(|m| (!m.is_primary, m.x, m.y));
+        for (idx, mon) in monitors.iter_mut().enumerate() {
+            mon.id = (idx + 1) as u32;
+            mon.name = format!("Display {}", idx + 1);
+        }
+        Ok(monitors)
     }
 
     fn warp_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {

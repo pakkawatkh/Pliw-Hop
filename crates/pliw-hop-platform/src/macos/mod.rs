@@ -5,7 +5,7 @@ use core_graphics::display::{CGDisplay, CGMainDisplayID};
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use pliw_hop_protocol::{MouseButton, PlatformKind};
+use pliw_hop_protocol::{MonitorInfo, MouseButton, PlatformKind};
 use std::ffi::c_void;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -135,6 +135,44 @@ impl PlatformBackend for MacOsBackend {
             width: bounds.size.width as f32,
             height: bounds.size.height as f32,
         })
+    }
+
+    fn list_displays(&self) -> Result<Vec<MonitorInfo>, PlatformError> {
+        let main_id = unsafe { CGMainDisplayID() };
+        let mut monitors = Vec::new();
+        if let Ok(ids) = CGDisplay::active_displays() {
+            for (idx, id) in ids.into_iter().enumerate() {
+                let b = CGDisplay::new(id).bounds();
+                if b.size.width > 0.0 && b.size.height > 0.0 {
+                    monitors.push(MonitorInfo {
+                        id,
+                        name: format!("Display {}", idx + 1),
+                        x: b.origin.x.round() as i32,
+                        y: b.origin.y.round() as i32,
+                        width: b.size.width.round() as u32,
+                        height: b.size.height.round() as u32,
+                        is_primary: id == main_id,
+                    });
+                }
+            }
+        }
+        if monitors.is_empty() {
+            let b = CGDisplay::main().bounds();
+            monitors.push(MonitorInfo {
+                id: main_id,
+                name: "Display 1".to_string(),
+                x: b.origin.x.round() as i32,
+                y: b.origin.y.round() as i32,
+                width: b.size.width.round().max(1.0) as u32,
+                height: b.size.height.round().max(1.0) as u32,
+                is_primary: true,
+            });
+        }
+        monitors.sort_by_key(|m| (!m.is_primary, m.x, m.y));
+        for (idx, mon) in monitors.iter_mut().enumerate() {
+            mon.name = format!("Display {}", idx + 1);
+        }
+        Ok(monitors)
     }
 
     fn warp_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {

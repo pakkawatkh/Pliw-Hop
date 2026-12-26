@@ -1,17 +1,18 @@
 mod config;
 mod session;
 
-use config::{fallback_config_path, load_config};
+use config::{fallback_config_path, load_config, KnownPeer};
 use pliw_hop_core::{
-    snap_to_anchor, ControlOwner, DiscoveredPeer, DiscoveryService, EdgeStateMachine, PairingState,
-    ScreenBounds, ScreenNode, DEFAULT_PORT,
+    normalize_monitors, snap_to_anchor_multi, union_bounds, ControlOwner, DiscoveredPeer,
+    DiscoveryService, EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
 };
 use pliw_hop_platform::{create_backend, DisplayRect, PermissionStatus};
-use pliw_hop_protocol::PlatformKind;
+use pliw_hop_protocol::{MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use session::{
-    connect_to_peer, ensure_capture_started, spawn_tcp_server, sync_edge_nodes, trigger_test_hop,
-    AppState, SharedState,
+    build_connected_remote_nodes, connect_by_address, connect_to_peer, ensure_capture_started,
+    spawn_auto_reconnect_loop, spawn_tcp_server, sync_edge_nodes, trigger_test_hop, AppState,
+    SharedState,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ pub struct AppSnapshot {
     pub port: u16,
     pub sharing_enabled: bool,
     pub swap_cmd_ctrl: bool,
+    pub sync_clipboard: bool,
     pub pairing_pin: String,
     pub require_pin: bool,
     pub last_connected_pin: Option<String>,
@@ -35,56 +37,30 @@ pub struct AppSnapshot {
     pub capture_error: Option<String>,
     pub control_owner: String,
     pub primary_display: Option<DisplayRect>,
+    pub local_monitors: Vec<MonitorInfo>,
     pub discovered_peers: Vec<DiscoveredPeer>,
+    pub known_peers: Vec<KnownPeer>,
+    pub trusted_peer_ids: Vec<String>,
     pub connected_peer_ids: Vec<String>,
     pub screens: Vec<ScreenNode>,
 }
 
-fn build_screens(
-    guard: &AppState,
-    local_display: DisplayRect,
-    peers: &[DiscoveredPeer],
-) -> Vec<ScreenNode> {
-    let mut screens = Vec::with_capacity(1 + peers.len());
-    screens.push(ScreenNode {
+fn build_all_screens(guard: &AppState) -> Vec<ScreenNode> {
+    let (norm_local, local_w, local_h) = normalize_monitors(&guard.local_monitors);
+    let local_node = ScreenNode {
         device_id: guard.device_id.clone(),
         device_name: guard.device_name.clone(),
         platform: PlatformKind::current(),
         is_local: true,
-        x: local_display.x,
-        y: local_display.y,
-        width: local_display.width,
-        height: local_display.height,
-    });
+        x: guard.local_bounds.x,
+        y: guard.local_bounds.y,
+        width: local_w,
+        height: local_h,
+        monitors: norm_local,
+    };
 
-    let mut next_x = local_display.x + local_display.width;
-    for peer in peers {
-        if !guard.sessions.contains_key(&peer.device_id) {
-            continue;
-        }
-        let w = peer.screen_width as f32;
-        let h = peer.screen_height as f32;
-        let (x, y) = guard
-            .peer_positions
-            .get(&peer.device_id)
-            .copied()
-            .unwrap_or_else(|| {
-                let pos = (next_x, local_display.y + (local_display.height - h) * 0.5);
-                next_x += w;
-                (pos.0.round(), pos.1.round())
-            });
-        screens.push(ScreenNode {
-            device_id: peer.device_id.clone(),
-            device_name: peer.device_name.clone(),
-            platform: peer.platform,
-            is_local: false,
-            x,
-            y,
-            width: w,
-            height: h,
-        });
-    }
-
+    let mut screens = vec![local_node];
+    screens.extend(build_connected_remote_nodes(guard));
     screens
 }
 
@@ -93,30 +69,38 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     let backend = create_backend();
     let permissions = backend.check_permissions();
-    let primary_display = backend.primary_display().ok();
-    let local_rect = primary_display.unwrap_or(DisplayRect {
-        x: 0.0,
-        y: 0.0,
-        width: 1440.0,
-        height: 900.0,
+    let local_monitors = backend.list_displays().unwrap_or_else(|_| {
+        vec![MonitorInfo {
+            id: 1,
+            name: "Display 1".into(),
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            is_primary: true,
+        }]
     });
-    let local_bounds = ScreenBounds {
-        x: local_rect.x,
-        y: local_rect.y,
-        width: local_rect.width,
-        height: local_rect.height,
-    };
-    guard.local_bounds = local_bounds;
-    guard.edge_sm.set_local_bounds(local_bounds);
+    guard.local_monitors = local_monitors.clone();
     sync_edge_nodes(&mut guard);
+
+    let primary_display = Some(DisplayRect {
+        x: guard.local_bounds.x,
+        y: guard.local_bounds.y,
+        width: guard.local_bounds.width,
+        height: guard.local_bounds.height,
+    });
 
     let discovered_peers = guard
         .discovery
         .as_ref()
         .map(|d| d.list_peers())
         .unwrap_or_default();
+    let mut known_peers: Vec<KnownPeer> = guard.known_peers.values().cloned().collect();
+    known_peers.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+
+    let trusted_peer_ids: Vec<String> = guard.pairing.trusted_peers.iter().cloned().collect();
     let connected_peer_ids: Vec<String> = guard.sessions.keys().cloned().collect();
-    let screens = build_screens(&guard, local_rect, &discovered_peers);
+    let screens = build_all_screens(&guard);
     let control_owner = match guard.edge_sm.owner() {
         ControlOwner::Local => "local".to_string(),
         ControlOwner::Remote { peer_id, .. } => format!("remote:{peer_id}"),
@@ -129,6 +113,7 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
         port: guard.port,
         sharing_enabled: guard.sharing_enabled,
         swap_cmd_ctrl: guard.swap_cmd_ctrl,
+        sync_clipboard: guard.sync_clipboard,
         pairing_pin: guard.pairing.active_pin.clone(),
         require_pin: guard.pairing.require_pin,
         last_connected_pin: guard.pairing.last_connected_pin.clone(),
@@ -137,7 +122,10 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
         capture_error: guard.capture_error.clone(),
         control_owner,
         primary_display,
+        local_monitors,
         discovered_peers,
+        known_peers,
+        trusted_peer_ids,
         connected_peer_ids,
         screens,
     })
@@ -172,6 +160,14 @@ fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, 
     guard.swap_cmd_ctrl = swap;
     guard.persist();
     Ok(guard.swap_cmd_ctrl)
+}
+
+#[tauri::command]
+fn set_sync_clipboard(state: State<'_, SharedState>, enabled: bool) -> Result<bool, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard.sync_clipboard = enabled;
+    guard.persist();
+    Ok(guard.sync_clipboard)
 }
 
 #[tauri::command]
@@ -212,14 +208,62 @@ async fn connect_peer(
 }
 
 #[tauri::command]
+async fn connect_manual(
+    state: State<'_, SharedState>,
+    host: String,
+    port: u16,
+    pin: String,
+) -> Result<(), String> {
+    connect_by_address(Arc::clone(state.inner()), host, port, pin).await
+}
+
+#[tauri::command]
 fn disconnect_peer(state: State<'_, SharedState>, device_id: String) -> Result<(), String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard.manually_disconnected.insert(device_id.clone());
     guard.sessions.remove(&device_id);
     guard.edge_sm.return_to_local();
     guard.receiving_remote = false;
+    sync_edge_nodes(&mut guard);
     let backend = create_backend();
     let _ = backend.set_cursor_locked(false);
     Ok(())
+}
+
+#[tauri::command]
+fn forget_peer(state: State<'_, SharedState>, device_id: String) -> Result<(), String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    guard.manually_disconnected.insert(device_id.clone());
+    guard.sessions.remove(&device_id);
+    guard.known_peers.remove(&device_id);
+    guard.peer_positions.remove(&device_id);
+    guard.pairing.untrust_peer(&device_id);
+    guard.edge_sm.return_to_local();
+    guard.receiving_remote = false;
+    sync_edge_nodes(&mut guard);
+    guard.persist();
+    let backend = create_backend();
+    let _ = backend.set_cursor_locked(false);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_auto_connect(
+    state: State<'_, SharedState>,
+    device_id: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if let Some(kp) = guard.known_peers.get_mut(&device_id) {
+        kp.auto_connect = enabled;
+        if enabled {
+            guard.manually_disconnected.remove(&device_id);
+        }
+        guard.persist();
+        Ok(enabled)
+    } else {
+        Err("Device not found in remembered list".into())
+    }
 }
 
 #[tauri::command]
@@ -237,14 +281,32 @@ fn set_screen_position(
     height: f32,
 ) -> Result<(f32, f32), String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let anchor = guard.local_bounds;
-    let moving = ScreenBounds {
+    let anchor_monitors = guard.local_monitor_bounds();
+    let moving_group = ScreenBounds {
         x,
         y,
         width,
         height,
     };
-    let snapped = snap_to_anchor(&moving, &anchor);
+
+    let moving_monitors: Vec<ScreenBounds> = guard
+        .sessions
+        .get(&device_id)
+        .filter(|s| !s.monitors.is_empty())
+        .map(|s| {
+            let (norm, _, _) = normalize_monitors(&s.monitors);
+            norm.into_iter()
+                .map(|m| ScreenBounds {
+                    x: x + m.x as f32,
+                    y: y + m.y as f32,
+                    width: m.width as f32,
+                    height: m.height as f32,
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![moving_group]);
+
+    let snapped = snap_to_anchor_multi(&moving_group, &moving_monitors, &anchor_monitors);
     guard.peer_positions.insert(device_id, snapped);
     sync_edge_nodes(&mut guard);
     guard.persist();
@@ -272,26 +334,36 @@ pub fn run() {
         let _ = backend.request_permissions();
     }
 
-    let local_display = backend.primary_display().unwrap_or(DisplayRect {
-        x: 0.0,
-        y: 0.0,
-        width: 1440.0,
-        height: 900.0,
+    let local_monitors = backend.list_displays().unwrap_or_else(|_| {
+        vec![MonitorInfo {
+            id: 1,
+            name: "Display 1".into(),
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            is_primary: true,
+        }]
     });
-    let local_bounds = ScreenBounds {
-        x: local_display.x,
-        y: local_display.y,
-        width: local_display.width,
-        height: local_display.height,
-    };
+    let local_monitor_bounds: Vec<ScreenBounds> = local_monitors
+        .iter()
+        .map(|m| ScreenBounds {
+            x: m.x as f32,
+            y: m.y as f32,
+            width: m.width as f32,
+            height: m.height as f32,
+        })
+        .collect();
+    let local_bounds = union_bounds(&local_monitor_bounds);
 
     let discovery = DiscoveryService::start(
         device_id.clone(),
         device_name.clone(),
         PlatformKind::current(),
         DEFAULT_PORT,
-        local_display.width.round() as u32,
-        local_display.height.round() as u32,
+        local_bounds.width.round() as u32,
+        local_bounds.height.round() as u32,
+        &local_monitors,
     )
     .ok();
 
@@ -303,6 +375,9 @@ pub fn run() {
         trusted_peers,
     };
 
+    let mut edge_sm = EdgeStateMachine::new(local_bounds);
+    edge_sm.set_local_monitors(local_monitor_bounds);
+
     let shared_state: SharedState = Arc::new(Mutex::new(AppState {
         config_path,
         device_id,
@@ -310,18 +385,24 @@ pub fn run() {
         port: DEFAULT_PORT,
         sharing_enabled: false,
         swap_cmd_ctrl: cfg.swap_cmd_ctrl,
+        sync_clipboard: cfg.sync_clipboard,
+        last_clipboard_hash: None,
         pairing,
         peer_positions: cfg.peer_positions,
+        known_peers: cfg.known_peers,
+        manually_disconnected: HashSet::new(),
         discovery,
         sessions: std::collections::HashMap::new(),
-        edge_sm: EdgeStateMachine::new(local_bounds),
+        edge_sm,
         local_bounds,
+        local_monitors,
         capture_started: false,
         capture_error: None,
         receiving_remote: false,
     }));
 
     let server_state = Arc::clone(&shared_state);
+    let reconnect_state = Arc::clone(&shared_state);
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -333,6 +414,7 @@ pub fn run() {
         })
         .setup(move |app| {
             spawn_tcp_server(server_state);
+            spawn_auto_reconnect_loop(reconnect_state);
 
             let show_item = MenuItem::with_id(app, "show", "Show Pliw Hop", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -374,11 +456,15 @@ pub fn run() {
             request_permissions,
             toggle_sharing,
             set_swap_cmd_ctrl,
+            set_sync_clipboard,
             rotate_pin,
             set_custom_pin,
             set_require_pin,
             connect_peer,
+            connect_manual,
             disconnect_peer,
+            forget_peer,
+            set_auto_connect,
             test_hop,
             set_screen_position,
         ])

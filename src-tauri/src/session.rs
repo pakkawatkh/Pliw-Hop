@@ -1,14 +1,14 @@
-use crate::config::{save_config, PersistedConfig};
+use crate::config::{save_config, KnownPeer, PersistedConfig};
 use pliw_hop_core::{
-    hash_pin, read_frame, translate_keycode, write_frame, ControlOwner, DiscoveryService,
-    EdgeAction, EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
+    clamp_point_in_monitors, hash_pin, normalize_monitors, read_frame, sha256_hex,
+    translate_keycode, union_bounds, write_frame, ControlOwner, DiscoveryService, EdgeAction,
+    EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
 };
 use pliw_hop_platform::{
     create_backend, start_input_capture, CaptureDecision, CapturedEvent, ClipboardBridge,
-    DisplayRect,
 };
-use pliw_hop_protocol::{Edge, Frame, PlatformKind, PROTOCOL_VERSION};
-use std::collections::HashMap;
+use pliw_hop_protocol::{Edge, Frame, MonitorInfo, PlatformKind, PROTOCOL_VERSION};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,9 @@ use tokio::sync::mpsc;
 
 pub struct PeerSession {
     pub tx: mpsc::UnboundedSender<Frame>,
-    pub _platform: PlatformKind,
+    pub platform: PlatformKind,
+    pub device_name: String,
+    pub monitors: Vec<MonitorInfo>,
 }
 
 pub struct AppState {
@@ -27,12 +29,17 @@ pub struct AppState {
     pub port: u16,
     pub sharing_enabled: bool,
     pub swap_cmd_ctrl: bool,
+    pub sync_clipboard: bool,
+    pub last_clipboard_hash: Option<String>,
     pub pairing: PairingState,
     pub peer_positions: HashMap<String, (f32, f32)>,
+    pub known_peers: HashMap<String, KnownPeer>,
+    pub manually_disconnected: HashSet<String>,
     pub discovery: Option<DiscoveryService>,
     pub sessions: HashMap<String, PeerSession>,
     pub edge_sm: EdgeStateMachine,
     pub local_bounds: ScreenBounds,
+    pub local_monitors: Vec<MonitorInfo>,
     pub capture_started: bool,
     pub capture_error: Option<String>,
     pub receiving_remote: bool,
@@ -46,56 +53,112 @@ impl AppState {
             require_pin: self.pairing.require_pin,
             last_connected_pin: self.pairing.last_connected_pin.clone(),
             swap_cmd_ctrl: self.swap_cmd_ctrl,
+            sync_clipboard: self.sync_clipboard,
             peer_positions: self.peer_positions.clone(),
             trusted_peers: self.pairing.trusted_peers.iter().cloned().collect(),
+            known_peers: self.known_peers.clone(),
         };
         let _ = save_config(&self.config_path, &cfg);
+    }
+
+    pub fn local_monitor_bounds(&self) -> Vec<ScreenBounds> {
+        if self.local_monitors.is_empty() {
+            return vec![self.local_bounds];
+        }
+        self.local_monitors
+            .iter()
+            .map(|m| ScreenBounds {
+                x: m.x as f32,
+                y: m.y as f32,
+                width: m.width as f32,
+                height: m.height as f32,
+            })
+            .collect()
     }
 }
 
 pub type SharedState = Arc<Mutex<AppState>>;
 
-pub fn sync_edge_nodes(guard: &mut AppState) {
-    let peers = guard
+pub fn build_connected_remote_nodes(guard: &AppState) -> Vec<ScreenNode> {
+    let discovered_map: HashMap<String, _> = guard
         .discovery
         .as_ref()
-        .map(|d| d.list_peers())
+        .map(|d| {
+            d.list_peers()
+                .into_iter()
+                .map(|p| (p.device_id.clone(), p))
+                .collect()
+        })
         .unwrap_or_default();
-    let local = DisplayRect {
-        x: guard.local_bounds.x,
-        y: guard.local_bounds.y,
-        width: guard.local_bounds.width,
-        height: guard.local_bounds.height,
-    };
-    let mut next_x = local.x + local.width;
+
+    let local = guard.local_bounds;
+    let mut next_x = local.right();
+    let mut session_ids: Vec<&String> = guard.sessions.keys().collect();
+    session_ids.sort();
+
     let mut nodes = Vec::new();
-    for peer in &peers {
-        if !guard.sessions.contains_key(&peer.device_id) {
+    for peer_id in session_ids {
+        let Some(session) = guard.sessions.get(peer_id) else {
             continue;
-        }
-        let w = peer.screen_width as f32;
-        let h = peer.screen_height as f32;
+        };
+        let raw_monitors = if !session.monitors.is_empty() {
+            session.monitors.clone()
+        } else if let Some(dp) = discovered_map.get(peer_id) {
+            dp.monitors.clone()
+        } else if let Some(kp) = guard.known_peers.get(peer_id) {
+            kp.monitors.clone()
+        } else {
+            vec![]
+        };
+
+        let (norm_monitors, w, h) = normalize_monitors(&raw_monitors);
         let (x, y) = guard
             .peer_positions
-            .get(&peer.device_id)
+            .get(peer_id)
             .copied()
             .unwrap_or_else(|| {
                 let pos = (next_x, local.y + (local.height - h) * 0.5);
                 next_x += w;
                 (pos.0.round(), pos.1.round())
             });
+
         nodes.push(ScreenNode {
-            device_id: peer.device_id.clone(),
-            device_name: peer.device_name.clone(),
-            platform: peer.platform,
+            device_id: peer_id.clone(),
+            device_name: session.device_name.clone(),
+            platform: session.platform,
             is_local: false,
             x,
             y,
             width: w,
             height: h,
+            monitors: norm_monitors,
         });
     }
+    nodes
+}
+
+pub fn sync_edge_nodes(guard: &mut AppState) {
+    let local_mons = guard.local_monitor_bounds();
+    guard.local_bounds = union_bounds(&local_mons);
+    guard.edge_sm.set_local_monitors(local_mons);
+    let nodes = build_connected_remote_nodes(guard);
     guard.edge_sm.set_remote_nodes(nodes);
+}
+
+fn maybe_send_clipboard(guard: &mut AppState, tx: &mpsc::UnboundedSender<Frame>) {
+    if !guard.sync_clipboard {
+        return;
+    }
+    if let Ok(text) = ClipboardBridge::get_text() {
+        if text.is_empty() || text.len() > 256 * 1024 {
+            return;
+        }
+        let hash = sha256_hex(text.as_bytes());
+        if guard.last_clipboard_hash.as_deref() != Some(hash.as_str()) {
+            guard.last_clipboard_hash = Some(hash.clone());
+            let _ = tx.send(Frame::ClipboardText { text, sha256: hash });
+        }
+    }
 }
 
 pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
@@ -131,8 +194,9 @@ pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
                         ratio,
                     } = guard.edge_sm.on_local_cursor(x, y)
                     {
-                        if let Some(session) = guard.sessions.get(&peer_id) {
-                            let _ = session.tx.send(Frame::EnterScreen {
+                        if let Some(tx) = guard.sessions.get(&peer_id).map(|s| s.tx.clone()) {
+                            maybe_send_clipboard(&mut guard, &tx);
+                            let _ = tx.send(Frame::EnterScreen {
                                 from_edge: remote_entry_edge,
                                 ratio,
                             });
@@ -149,7 +213,6 @@ pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
                         if dx.abs() > 0.0 || dy.abs() > 0.0 {
                             let _ = session.tx.send(Frame::MouseMoveDelta { dx, dy });
                         }
-                        let _ = backend.set_cursor_locked(true);
                         CaptureDecision::Suppress
                     } else {
                         guard.edge_sm.return_to_local();
@@ -224,17 +287,17 @@ pub fn ensure_capture_started(state: SharedState) -> Result<(), String> {
 pub fn trigger_test_hop(state: SharedState, peer_id: String) -> Result<(), String> {
     ensure_capture_started(Arc::clone(&state))?;
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let session = guard
+    let tx = guard
         .sessions
         .get(&peer_id)
+        .map(|s| s.tx.clone())
         .ok_or_else(|| "Peer is not connected".to_string())?;
-    session
-        .tx
-        .send(Frame::EnterScreen {
-            from_edge: Edge::Left,
-            ratio: 0.5,
-        })
-        .map_err(|e| e.to_string())?;
+    maybe_send_clipboard(&mut guard, &tx);
+    tx.send(Frame::EnterScreen {
+        from_edge: Edge::Left,
+        ratio: 0.5,
+    })
+    .map_err(|e| e.to_string())?;
     guard.sharing_enabled = true;
     guard.edge_sm.force_remote(peer_id, Edge::Right);
     let backend = create_backend();
@@ -251,13 +314,72 @@ pub fn spawn_tcp_server(state: SharedState) {
         };
 
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, remote_addr)) = listener.accept().await else {
                 continue;
             };
             let state_conn = Arc::clone(&state);
+            let remote_ip = remote_addr.ip().to_string();
             tauri::async_runtime::spawn(async move {
-                let _ = handle_incoming_connection(state_conn, stream).await;
+                let _ = handle_incoming_connection(state_conn, stream, remote_ip).await;
             });
+        }
+    });
+}
+
+pub fn spawn_auto_reconnect_loop(state: SharedState) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(4));
+        loop {
+            interval.tick().await;
+
+            let candidates: Vec<(String, String, u16)> = {
+                let Ok(guard) = state.lock() else {
+                    continue;
+                };
+                let discovered_map: HashMap<String, _> = guard
+                    .discovery
+                    .as_ref()
+                    .map(|d| {
+                        d.list_peers()
+                            .into_iter()
+                            .map(|p| (p.device_id.clone(), p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                guard
+                    .known_peers
+                    .values()
+                    .filter(|kp| {
+                        kp.auto_connect
+                            && !guard.sessions.contains_key(&kp.device_id)
+                            && !guard.manually_disconnected.contains(&kp.device_id)
+                    })
+                    .filter_map(|kp| {
+                        if let Some(dp) = discovered_map.get(&kp.device_id) {
+                            Some((kp.device_id.clone(), dp.host.clone(), dp.port))
+                        } else if !kp.last_host.is_empty() && kp.last_port > 0 {
+                            Some((kp.device_id.clone(), kp.last_host.clone(), kp.last_port))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+
+            for (peer_id, host, port) in candidates {
+                let still_needed = state
+                    .lock()
+                    .map(|g| {
+                        !g.sessions.contains_key(&peer_id)
+                            && !g.manually_disconnected.contains(&peer_id)
+                    })
+                    .unwrap_or(false);
+                if !still_needed {
+                    continue;
+                }
+                let _ = connect_by_address(Arc::clone(&state), host, port, String::new()).await;
+            }
         }
     });
 }
@@ -265,21 +387,41 @@ pub fn spawn_tcp_server(state: SharedState) {
 async fn handle_incoming_connection(
     state: SharedState,
     mut stream: TcpStream,
+    remote_ip: String,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
 
     let first = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
-    let (peer_id, peer_platform) = match first {
+    let (peer_id, peer_name, peer_platform, peer_monitors) = match first {
         Frame::Hello {
             device_id,
+            device_name,
             platform,
+            screen_width,
+            screen_height,
+            monitors,
             ..
-        } => (device_id, platform),
+        } => {
+            let mons = if monitors.is_empty() {
+                vec![MonitorInfo {
+                    id: 1,
+                    name: "Display 1".into(),
+                    x: 0,
+                    y: 0,
+                    width: screen_width.max(1),
+                    height: screen_height.max(1),
+                    is_primary: true,
+                }]
+            } else {
+                monitors
+            };
+            (device_id, device_name, platform, mons)
+        }
         _ => return Err("expected Hello frame".into()),
     };
 
     let second = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
-    let accepted = match second {
+    let (accepted, local_hello) = match second {
         Frame::PairRequest {
             device_id,
             pin_hash,
@@ -289,11 +431,33 @@ async fn handle_incoming_connection(
             let ok = guard.pairing.is_trusted(&device_id)
                 || guard.pairing.authorize(&device_id, &pin_hash);
             if ok {
+                guard.manually_disconnected.remove(&peer_id);
+                guard.known_peers.insert(
+                    peer_id.clone(),
+                    KnownPeer {
+                        device_id: peer_id.clone(),
+                        device_name: peer_name.clone(),
+                        platform: peer_platform,
+                        last_host: remote_ip.clone(),
+                        last_port: DEFAULT_PORT,
+                        auto_connect: true,
+                        monitors: peer_monitors.clone(),
+                    },
+                );
                 guard.persist();
             }
-            ok
+            let hello = Frame::Hello {
+                device_id: guard.device_id.clone(),
+                device_name: guard.device_name.clone(),
+                platform: PlatformKind::current(),
+                protocol_version: PROTOCOL_VERSION,
+                screen_width: guard.local_bounds.width.round() as u32,
+                screen_height: guard.local_bounds.height.round() as u32,
+                monitors: guard.local_monitors.clone(),
+            };
+            (ok, hello)
         }
-        _ => false,
+        _ => return Err("expected PairRequest frame".into()),
     };
 
     let resp = Frame::PairResponse {
@@ -312,7 +476,11 @@ async fn handle_incoming_connection(
         return Ok(());
     }
 
-    register_and_run_session(state, peer_id, peer_platform, stream).await
+    write_frame(&mut stream, &local_hello)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    register_and_run_session(state, peer_id, peer_name, peer_platform, peer_monitors, stream).await
 }
 
 pub async fn connect_to_peer(
@@ -320,30 +488,53 @@ pub async fn connect_to_peer(
     peer_id: String,
     pin: String,
 ) -> Result<(), String> {
-    let (host, port, peer_platform, local_id, local_name, local_w, local_h) = {
-        let guard = state.lock().map_err(|e| e.to_string())?;
-        let peers = guard
+    let (host, port) = {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        guard.manually_disconnected.remove(&peer_id);
+        let discovered = guard
             .discovery
             .as_ref()
             .map(|d| d.list_peers())
-            .unwrap_or_default();
-        let peer = peers
+            .unwrap_or_default()
             .into_iter()
-            .find(|p| p.device_id == peer_id)
-            .ok_or_else(|| "Peer not found on LAN".to_string())?;
+            .find(|p| p.device_id == peer_id);
+
+        if let Some(peer) = discovered {
+            (peer.host, peer.port)
+        } else if let Some(kp) = guard.known_peers.get(&peer_id) {
+            (kp.last_host.clone(), kp.last_port)
+        } else {
+            return Err("Peer not found on LAN".to_string());
+        }
+    };
+
+    connect_by_address(state, host, port, pin).await
+}
+
+pub async fn connect_by_address(
+    state: SharedState,
+    host: String,
+    port: u16,
+    pin: String,
+) -> Result<(), String> {
+    let host_trimmed = host.trim().to_string();
+    if host_trimmed.is_empty() {
+        return Err("Host IP address is required".into());
+    }
+
+    let (local_id, local_name, local_w, local_h, local_monitors) = {
+        let guard = state.lock().map_err(|e| e.to_string())?;
         (
-            peer.host,
-            peer.port,
-            peer.platform,
             guard.device_id.clone(),
             guard.device_name.clone(),
             guard.local_bounds.width.round() as u32,
             guard.local_bounds.height.round() as u32,
+            guard.local_monitors.clone(),
         )
     };
 
-    let addr = format!("{host}:{port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&addr))
+    let addr = format!("{host_trimmed}:{port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
         .await
         .map_err(|_| format!("Connection timed out to {addr}"))?
         .map_err(|e| format!("Failed to connect to {addr}: {e}"))?;
@@ -358,6 +549,7 @@ pub async fn connect_to_peer(
             protocol_version: PROTOCOL_VERSION,
             screen_width: local_w,
             screen_height: local_h,
+            monitors: local_monitors,
         },
     )
     .await
@@ -375,14 +567,13 @@ pub async fn connect_to_peer(
     .await
     .map_err(|e| e.to_string())?;
 
-    let resp = read_frame(&mut stream).await.map_err(|e| e.to_string())?;
+    let resp = tokio::time::timeout(Duration::from_secs(4), read_frame(&mut stream))
+        .await
+        .map_err(|_| "Handshake timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+
     match resp {
-        Frame::PairResponse { accepted: true, .. } => {
-            if let Ok(mut guard) = state.lock() {
-                guard.pairing.record_outbound_pin(&pin);
-                guard.persist();
-            }
-        }
+        Frame::PairResponse { accepted: true, .. } => {}
         Frame::PairResponse {
             accepted: false,
             reason,
@@ -390,9 +581,69 @@ pub async fn connect_to_peer(
         _ => return Err("Unexpected response from peer".into()),
     }
 
+    let peer_hello = tokio::time::timeout(Duration::from_secs(4), read_frame(&mut stream))
+        .await
+        .map_err(|_| "Timed out waiting for peer display info".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let (peer_id, peer_name, peer_platform, peer_monitors) = match peer_hello {
+        Frame::Hello {
+            device_id,
+            device_name,
+            platform,
+            screen_width,
+            screen_height,
+            monitors,
+            ..
+        } => {
+            let mons = if monitors.is_empty() {
+                vec![MonitorInfo {
+                    id: 1,
+                    name: "Display 1".into(),
+                    x: 0,
+                    y: 0,
+                    width: screen_width.max(1),
+                    height: screen_height.max(1),
+                    is_primary: true,
+                }]
+            } else {
+                monitors
+            };
+            (device_id, device_name, platform, mons)
+        }
+        _ => return Err("Expected peer Hello after PairResponse".into()),
+    };
+
+    if let Ok(mut guard) = state.lock() {
+        guard.pairing.record_outbound_pin(&pin);
+        guard.pairing.trust_peer(&peer_id);
+        guard.manually_disconnected.remove(&peer_id);
+        guard.known_peers.insert(
+            peer_id.clone(),
+            KnownPeer {
+                device_id: peer_id.clone(),
+                device_name: peer_name.clone(),
+                platform: peer_platform,
+                last_host: host_trimmed,
+                last_port: port,
+                auto_connect: true,
+                monitors: peer_monitors.clone(),
+            },
+        );
+        guard.persist();
+    }
+
     let state_bg = Arc::clone(&state);
     tauri::async_runtime::spawn(async move {
-        let _ = register_and_run_session(state_bg, peer_id, peer_platform, stream).await;
+        let _ = register_and_run_session(
+            state_bg,
+            peer_id,
+            peer_name,
+            peer_platform,
+            peer_monitors,
+            stream,
+        )
+        .await;
     });
 
     Ok(())
@@ -401,7 +652,9 @@ pub async fn connect_to_peer(
 async fn register_and_run_session(
     state: SharedState,
     peer_id: String,
+    peer_name: String,
     peer_platform: PlatformKind,
+    peer_monitors: Vec<MonitorInfo>,
     stream: TcpStream,
 ) -> Result<(), String> {
     let (mut reader, mut writer) = stream.into_split();
@@ -413,7 +666,9 @@ async fn register_and_run_session(
             peer_id.clone(),
             PeerSession {
                 tx: tx.clone(),
-                _platform: peer_platform,
+                platform: peer_platform,
+                device_name: peer_name,
+                monitors: peer_monitors,
             },
         );
         sync_edge_nodes(&mut guard);
@@ -458,32 +713,37 @@ async fn register_and_run_session(
                 }
             }
             Frame::EnterScreen { from_edge, ratio } => {
-                let bounds = if let Ok(mut guard) = state.lock() {
+                let (bounds, monitors) = if let Ok(mut guard) = state.lock() {
                     guard.receiving_remote = true;
-                    guard.local_bounds
+                    (guard.local_bounds, guard.local_monitor_bounds())
                 } else {
-                    ScreenBounds {
+                    let fb = ScreenBounds {
                         x: 0.0,
                         y: 0.0,
                         width: 1920.0,
                         height: 1080.0,
-                    }
+                    };
+                    (fb, vec![fb])
                 };
-                remote_cursor = bounds.entry_point(from_edge, ratio);
+                let raw_entry = bounds.entry_point(from_edge, ratio);
+                remote_cursor = clamp_point_in_monitors(&monitors, raw_entry.0, raw_entry.1);
                 entry_edge = Some(from_edge);
                 entered_at = Some(Instant::now());
                 let _ = backend.set_cursor_locked(false);
                 let _ = backend.inject_mouse_move(remote_cursor.0, remote_cursor.1);
             }
             Frame::MouseMoveDelta { dx, dy } => {
-                let bounds = state
+                let (bounds, monitors) = state
                     .lock()
-                    .map(|g| g.local_bounds)
-                    .unwrap_or(ScreenBounds {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 1920.0,
-                        height: 1080.0,
+                    .map(|g| (g.local_bounds, g.local_monitor_bounds()))
+                    .unwrap_or_else(|_| {
+                        let fb = ScreenBounds {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 1920.0,
+                            height: 1080.0,
+                        };
+                        (fb, vec![fb])
                     });
                 let nx = remote_cursor.0 + dx;
                 let ny = remote_cursor.1 + dy;
@@ -506,6 +766,7 @@ async fn register_and_run_session(
                         entered_at = None;
                         if let Ok(mut guard) = state.lock() {
                             guard.receiving_remote = false;
+                            maybe_send_clipboard(&mut guard, &tx);
                         }
                         let ratio = match edge {
                             Edge::Left | Edge::Right => {
@@ -521,7 +782,7 @@ async fn register_and_run_session(
                         });
                     }
                 } else {
-                    remote_cursor = bounds.clamp_point(nx, ny);
+                    remote_cursor = clamp_point_in_monitors(&monitors, nx, ny);
                     let _ = backend.inject_mouse_move(remote_cursor.0, remote_cursor.1);
                 }
             }
@@ -543,13 +804,21 @@ async fn register_and_run_session(
                 if let Ok(mut guard) = state.lock() {
                     guard.edge_sm.return_to_local();
                     let bounds = guard.local_bounds;
-                    let (rx, ry) = bounds.entry_point(to_edge.opposite(), ratio);
+                    let monitors = guard.local_monitor_bounds();
+                    let raw = bounds.entry_point(to_edge.opposite(), ratio);
+                    let (rx, ry) = clamp_point_in_monitors(&monitors, raw.0, raw.1);
                     let _ = backend.set_cursor_locked(false);
                     let _ = backend.warp_cursor(rx, ry);
                 }
             }
-            Frame::ClipboardText { text, .. } => {
-                let _ = ClipboardBridge::set_text(&text);
+            Frame::ClipboardText { text, sha256 } => {
+                let allow = state.lock().map(|g| g.sync_clipboard).unwrap_or(true);
+                if allow {
+                    if let Ok(mut guard) = state.lock() {
+                        guard.last_clipboard_hash = Some(sha256);
+                    }
+                    let _ = ClipboardBridge::set_text(&text);
+                }
             }
             _ => {}
         }
@@ -559,14 +828,23 @@ async fn register_and_run_session(
     write_handle.abort();
 
     if let Ok(mut guard) = state.lock() {
-        guard.sessions.remove(&peer_id);
-        guard.receiving_remote = false;
-        if matches!(
-            guard.edge_sm.owner(),
-            ControlOwner::Remote { peer_id: active, .. } if active == &peer_id
-        ) {
-            guard.edge_sm.return_to_local();
-            let _ = backend.set_cursor_locked(false);
+        // Only remove if this exact session is still the active one (prevents race on reconnect)
+        let is_same = guard
+            .sessions
+            .get(&peer_id)
+            .map(|s| s.tx.same_channel(&tx))
+            .unwrap_or(false);
+        if is_same {
+            guard.sessions.remove(&peer_id);
+            guard.receiving_remote = false;
+            if matches!(
+                guard.edge_sm.owner(),
+                ControlOwner::Remote { peer_id: active, .. } if active == &peer_id
+            ) {
+                guard.edge_sm.return_to_local();
+                let _ = backend.set_cursor_locked(false);
+            }
+            sync_edge_nodes(&mut guard);
         }
     }
 

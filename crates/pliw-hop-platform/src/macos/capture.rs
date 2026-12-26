@@ -67,6 +67,7 @@ const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_KEY_UP: u32 = 11;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
@@ -172,6 +173,29 @@ extern "C" fn tap_callback(
                 modifiers,
             })
         }
+        K_CG_EVENT_FLAGS_CHANGED => {
+            let keycode =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) } as u32;
+            let flags = unsafe { CGEventGetFlags(event) };
+            let modifiers = Modifiers {
+                shift: (flags & FLAG_SHIFT) != 0,
+                ctrl: (flags & FLAG_CTRL) != 0,
+                alt: (flags & FLAG_ALT) != 0,
+                meta: (flags & FLAG_META) != 0,
+            };
+            let pressed = match keycode {
+                56 | 60 => modifiers.shift,
+                59 | 62 => modifiers.ctrl,
+                58 | 61 => modifiers.alt,
+                55 | 54 => modifiers.meta,
+                _ => false,
+            };
+            Some(CapturedEvent::Key {
+                keycode,
+                pressed,
+                modifiers,
+            })
+        }
         _ => None,
     };
 
@@ -201,6 +225,7 @@ pub fn start_macos_capture(
             | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
             | (1 << K_CG_EVENT_KEY_DOWN)
             | (1 << K_CG_EVENT_KEY_UP)
+            | (1 << K_CG_EVENT_FLAGS_CHANGED)
             | (1 << K_CG_EVENT_SCROLL_WHEEL)
             | (1 << K_CG_EVENT_OTHER_MOUSE_DOWN)
             | (1 << K_CG_EVENT_OTHER_MOUSE_UP)

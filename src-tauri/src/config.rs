@@ -1,9 +1,27 @@
 use pliw_hop_core::generate_pin;
+use pliw_hop_protocol::{MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnownPeer {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub last_host: String,
+    pub last_port: u16,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedConfig {
@@ -12,8 +30,12 @@ pub struct PersistedConfig {
     pub require_pin: bool,
     pub last_connected_pin: Option<String>,
     pub swap_cmd_ctrl: bool,
+    #[serde(default = "default_true")]
+    pub sync_clipboard: bool,
     pub peer_positions: HashMap<String, (f32, f32)>,
     pub trusted_peers: Vec<String>,
+    #[serde(default)]
+    pub known_peers: HashMap<String, KnownPeer>,
 }
 
 impl Default for PersistedConfig {
@@ -24,8 +46,10 @@ impl Default for PersistedConfig {
             require_pin: true,
             last_connected_pin: None,
             swap_cmd_ctrl: true,
+            sync_clipboard: true,
             peer_positions: HashMap::new(),
             trusted_peers: Vec::new(),
+            known_peers: HashMap::new(),
         }
     }
 }

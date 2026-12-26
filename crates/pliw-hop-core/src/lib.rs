@@ -5,11 +5,14 @@ pub mod topology;
 pub mod transfer;
 pub mod transport;
 
-pub use discovery::{DiscoveredPeer, DiscoveryService, SERVICE_TYPE};
+pub use discovery::{
+    decode_monitors_txt, encode_monitors_txt, DiscoveredPeer, DiscoveryService, SERVICE_TYPE,
+};
 pub use keymap::translate_keycode;
 pub use pairing::{generate_pin, hash_pin, verify_pin, PairingState};
 pub use topology::{
-    snap_to_anchor, ControlOwner, EdgeAction, EdgeStateMachine, ScreenBounds, ScreenNode,
+    clamp_point_in_monitors, normalize_monitors, snap_to_anchor, snap_to_anchor_multi,
+    union_bounds, ControlOwner, EdgeAction, EdgeStateMachine, ScreenBounds, ScreenNode,
 };
-pub use transfer::{FileTransferReceiver, FileTransferSender, CHUNK_SIZE};
+pub use transfer::{sha256_hex, FileTransferReceiver, FileTransferSender, CHUNK_SIZE};
 pub use transport::{read_frame, write_frame, TransportError, DEFAULT_PORT};

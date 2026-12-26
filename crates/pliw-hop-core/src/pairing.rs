@@ -80,6 +80,14 @@ impl PairingState {
     pub fn is_trusted(&self, remote_device_id: &str) -> bool {
         self.trusted_peers.contains(remote_device_id)
     }
+
+    pub fn trust_peer(&mut self, remote_device_id: &str) {
+        self.trusted_peers.insert(remote_device_id.to_string());
+    }
+
+    pub fn untrust_peer(&mut self, remote_device_id: &str) {
+        self.trusted_peers.remove(remote_device_id);
+    }
 }
 
 impl Default for PairingState {

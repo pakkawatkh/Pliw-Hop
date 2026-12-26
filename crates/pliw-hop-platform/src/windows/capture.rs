@@ -105,9 +105,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
+        let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        // Ignore synthetic/injected keyboard events (LLKHF_INJECTED = 0x10)
+        if (info.flags.0 & 0x10) != 0 {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
         if let Some(lock) = HOOK_STATE.get() {
             if let Ok(mut state) = lock.lock() {
-                let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let msg = wparam.0 as u32;
                 let pressed = match msg {
                     WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),

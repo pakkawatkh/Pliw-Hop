@@ -1,4 +1,4 @@
-use pliw_hop_protocol::{Edge, Modifiers, PlatformKind};
+use pliw_hop_protocol::{Edge, Modifiers, MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,14 @@ impl ScreenBounds {
         self.y + self.height
     }
 
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
     pub fn clamp_point(&self, x: f32, y: f32) -> (f32, f32) {
         (
-            x.clamp(self.x, self.x + self.width - 1.0),
-            y.clamp(self.y, self.y + self.height - 1.0),
+            x.clamp(self.x, self.x + (self.width - 1.0).max(0.0)),
+            y.clamp(self.y, self.y + (self.height - 1.0).max(0.0)),
         )
     }
 
@@ -32,15 +36,126 @@ impl ScreenBounds {
         let r = ratio.clamp(0.0, 1.0);
         let inset = 16.0;
         match from_edge {
-            Edge::Left => (self.x + inset, self.y + r * (self.height - 1.0)),
-            Edge::Right => (self.x + self.width - inset - 1.0, self.y + r * (self.height - 1.0)),
-            Edge::Top => (self.x + r * (self.width - 1.0), self.y + inset),
-            Edge::Bottom => (self.x + r * (self.width - 1.0), self.y + self.height - inset - 1.0),
+            Edge::Left => (self.x + inset, self.y + r * (self.height - 1.0).max(0.0)),
+            Edge::Right => (
+                self.x + self.width - inset - 1.0,
+                self.y + r * (self.height - 1.0).max(0.0),
+            ),
+            Edge::Top => (self.x + r * (self.width - 1.0).max(0.0), self.y + inset),
+            Edge::Bottom => (
+                self.x + r * (self.width - 1.0).max(0.0),
+                self.y + self.height - inset - 1.0,
+            ),
         }
+    }
+
+    pub fn overlaps(&self, other: &ScreenBounds, margin: f32) -> bool {
+        self.x < other.right() - margin
+            && self.right() > other.x + margin
+            && self.y < other.bottom() - margin
+            && self.bottom() > other.y + margin
     }
 }
 
-/// A display positioned freely in 2D virtual desktop coordinates (in real display units).
+/// Normalizes OS monitor coordinates so the top-left of the group is `(0, 0)`.
+/// Returns `(normalized_monitors, total_width, total_height)`.
+pub fn normalize_monitors(monitors: &[MonitorInfo]) -> (Vec<MonitorInfo>, f32, f32) {
+    if monitors.is_empty() {
+        let fallback = MonitorInfo {
+            id: 1,
+            name: "Display 1".to_string(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        };
+        return (vec![fallback], 1920.0, 1080.0);
+    }
+    let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+    let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+    let max_x = monitors
+        .iter()
+        .map(|m| m.x + m.width as i32)
+        .max()
+        .unwrap_or(1920);
+    let max_y = monitors
+        .iter()
+        .map(|m| m.y + m.height as i32)
+        .max()
+        .unwrap_or(1080);
+
+    let normalized = monitors
+        .iter()
+        .map(|m| MonitorInfo {
+            id: m.id,
+            name: m.name.clone(),
+            x: m.x - min_x,
+            y: m.y - min_y,
+            width: m.width,
+            height: m.height,
+            is_primary: m.is_primary,
+        })
+        .collect();
+    let total_w = (max_x - min_x).max(1) as f32;
+    let total_h = (max_y - min_y).max(1) as f32;
+    (normalized, total_w, total_h)
+}
+
+/// Computes the bounding box of a set of monitor bounds.
+pub fn union_bounds(monitors: &[ScreenBounds]) -> ScreenBounds {
+    if monitors.is_empty() {
+        return ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+    }
+    let min_x = monitors.iter().map(|m| m.x).fold(f32::INFINITY, f32::min);
+    let min_y = monitors.iter().map(|m| m.y).fold(f32::INFINITY, f32::min);
+    let max_x = monitors
+        .iter()
+        .map(ScreenBounds::right)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = monitors
+        .iter()
+        .map(ScreenBounds::bottom)
+        .fold(f32::NEG_INFINITY, f32::max);
+    ScreenBounds {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(1.0),
+        height: (max_y - min_y).max(1.0),
+    }
+}
+
+/// Clamps a point to the nearest point inside any real monitor in `monitors`.
+pub fn clamp_point_in_monitors(monitors: &[ScreenBounds], x: f32, y: f32) -> (f32, f32) {
+    if monitors.is_empty() {
+        return (x, y);
+    }
+    for m in monitors {
+        if m.contains(x, y) {
+            return (x, y);
+        }
+    }
+    let mut best = monitors[0].clamp_point(x, y);
+    let mut best_dist = f32::INFINITY;
+    for m in monitors {
+        let (cx, cy) = m.clamp_point(x, y);
+        let dx = cx - x;
+        let dy = cy - y;
+        let dist = dx * dx + dy * dy;
+        if dist < best_dist {
+            best_dist = dist;
+            best = (cx, cy);
+        }
+    }
+    best
+}
+
+/// A device (1 or more physical monitors) positioned in 2D virtual desktop coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ScreenNode {
     pub device_id: String,
@@ -51,6 +166,8 @@ pub struct ScreenNode {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub monitors: Vec<MonitorInfo>,
 }
 
 impl ScreenNode {
@@ -62,27 +179,43 @@ impl ScreenNode {
             height: self.height,
         }
     }
+
+    /// Returns each physical monitor positioned in virtual desktop space.
+    pub fn monitor_bounds(&self) -> Vec<ScreenBounds> {
+        if self.monitors.is_empty() {
+            return vec![self.bounds()];
+        }
+        self.monitors
+            .iter()
+            .map(|m| ScreenBounds {
+                x: self.x + m.x as f32,
+                y: self.y + m.y as f32,
+                width: m.width as f32,
+                height: m.height as f32,
+            })
+            .collect()
+    }
 }
 
-/// Snaps `moving` so its closest side sits flush against `anchor` while keeping freeform offset
-/// along the shared axis (allowing corner/offset placement without leaving an uncrossable gap).
+/// Snaps a single rectangle `moving` flush against `anchor`.
 pub fn snap_to_anchor(moving: &ScreenBounds, anchor: &ScreenBounds) -> (f32, f32) {
-    // Candidate snapped positions on all 4 sides of `anchor`, clamped so at least 20% overlaps
     let min_overlap_y = (moving.height.min(anchor.height) * 0.2).max(40.0);
     let min_overlap_x = (moving.width.min(anchor.width) * 0.2).max(40.0);
 
-    let clamped_y = moving
-        .y
-        .clamp(anchor.y - moving.height + min_overlap_y, anchor.bottom() - min_overlap_y);
-    let clamped_x = moving
-        .x
-        .clamp(anchor.x - moving.width + min_overlap_x, anchor.right() - min_overlap_x);
+    let clamped_y = moving.y.clamp(
+        anchor.y - moving.height + min_overlap_y,
+        anchor.bottom() - min_overlap_y,
+    );
+    let clamped_x = moving.x.clamp(
+        anchor.x - moving.width + min_overlap_x,
+        anchor.right() - min_overlap_x,
+    );
 
     let candidates = [
-        (anchor.right(), clamped_y),                 // Right of anchor
-        (anchor.x - moving.width, clamped_y),        // Left of anchor
-        (clamped_x, anchor.bottom()),                // Below anchor
-        (clamped_x, anchor.y - moving.height),       // Above anchor
+        (anchor.right(), clamped_y),
+        (anchor.x - moving.width, clamped_y),
+        (clamped_x, anchor.bottom()),
+        (clamped_x, anchor.y - moving.height),
     ];
 
     let mut best = candidates[0];
@@ -97,6 +230,70 @@ pub fn snap_to_anchor(moving: &ScreenBounds, anchor: &ScreenBounds) -> (f32, f32
         }
     }
     (best.0.round(), best.1.round())
+}
+
+/// Snaps a multi-monitor device group (`moving_group` containing `moving_monitors` in desktop space)
+/// flush against the closest non-overlapping edge of `anchor_monitors`.
+pub fn snap_to_anchor_multi(
+    moving_group: &ScreenBounds,
+    moving_monitors: &[ScreenBounds],
+    anchor_monitors: &[ScreenBounds],
+) -> (f32, f32) {
+    if moving_monitors.is_empty() || anchor_monitors.is_empty() {
+        let anchor_union = union_bounds(anchor_monitors);
+        return snap_to_anchor(moving_group, &anchor_union);
+    }
+
+    let mut best_shift: Option<(f32, f32)> = None;
+    let mut best_dist = f32::INFINITY;
+
+    for m in moving_monitors {
+        for a in anchor_monitors {
+            let min_overlap_y = (m.height.min(a.height) * 0.2).max(40.0);
+            let min_overlap_x = (m.width.min(a.width) * 0.2).max(40.0);
+
+            let clamped_y = m
+                .y
+                .clamp(a.y - m.height + min_overlap_y, a.bottom() - min_overlap_y);
+            let clamped_x = m
+                .x
+                .clamp(a.x - m.width + min_overlap_x, a.right() - min_overlap_x);
+
+            let shifts = [
+                (a.right() - m.x, clamped_y - m.y),
+                (a.x - m.width - m.x, clamped_y - m.y),
+                (clamped_x - m.x, a.bottom() - m.y),
+                (clamped_x - m.x, a.y - m.height - m.y),
+            ];
+
+            for (dx, dy) in shifts {
+                let overlaps_any = moving_monitors.iter().any(|mm| {
+                    let shifted = ScreenBounds {
+                        x: mm.x + dx,
+                        y: mm.y + dy,
+                        width: mm.width,
+                        height: mm.height,
+                    };
+                    anchor_monitors.iter().any(|am| shifted.overlaps(am, 1.0))
+                });
+                if overlaps_any {
+                    continue;
+                }
+                let dist = dx * dx + dy * dy;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_shift = Some((dx, dy));
+                }
+            }
+        }
+    }
+
+    if let Some((dx, dy)) = best_shift {
+        ((moving_group.x + dx).round(), (moving_group.y + dy).round())
+    } else {
+        let anchor_union = union_bounds(anchor_monitors);
+        snap_to_anchor(moving_group, &anchor_union)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +316,7 @@ pub enum EdgeAction {
 }
 
 pub struct EdgeStateMachine {
-    local_bounds: ScreenBounds,
+    local_monitors: Vec<ScreenBounds>,
     remote_nodes: Vec<ScreenNode>,
     owner: ControlOwner,
     last_heartbeat: Instant,
@@ -130,7 +327,7 @@ pub struct EdgeStateMachine {
 impl EdgeStateMachine {
     pub fn new(local_bounds: ScreenBounds) -> Self {
         Self {
-            local_bounds,
+            local_monitors: vec![local_bounds],
             remote_nodes: Vec::new(),
             owner: ControlOwner::Local,
             last_heartbeat: Instant::now(),
@@ -148,7 +345,13 @@ impl EdgeStateMachine {
     }
 
     pub fn set_local_bounds(&mut self, bounds: ScreenBounds) {
-        self.local_bounds = bounds;
+        self.local_monitors = vec![bounds];
+    }
+
+    pub fn set_local_monitors(&mut self, monitors: Vec<ScreenBounds>) {
+        if !monitors.is_empty() {
+            self.local_monitors = monitors;
+        }
     }
 
     pub fn set_remote_nodes(&mut self, nodes: Vec<ScreenNode>) {
@@ -163,13 +366,60 @@ impl EdgeStateMachine {
         self.last_heartbeat = Instant::now();
     }
 
-    /// Evaluates cursor position in local screen coordinates against all positioned remote screens.
+    fn has_adjacent_local_monitor(&self, current_idx: usize, edge: Edge, x: f32, y: f32) -> bool {
+        let lb = self.local_monitors[current_idx];
+        let tol = self.adjacency_tolerance_px;
+        for (idx, other) in self.local_monitors.iter().enumerate() {
+            if idx == current_idx {
+                continue;
+            }
+            let touches = match edge {
+                Edge::Right => {
+                    (other.x - lb.right()).abs() <= tol && y >= other.y && y <= other.bottom()
+                }
+                Edge::Left => {
+                    (other.right() - lb.x).abs() <= tol && y >= other.y && y <= other.bottom()
+                }
+                Edge::Bottom => {
+                    (other.y - lb.bottom()).abs() <= tol && x >= other.x && x <= other.right()
+                }
+                Edge::Top => {
+                    (other.bottom() - lb.y).abs() <= tol && x >= other.x && x <= other.right()
+                }
+            };
+            if touches {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates cursor position in local virtual desktop coordinates against all positioned remote monitors.
     pub fn on_local_cursor(&mut self, x: f32, y: f32) -> EdgeAction {
-        if !matches!(self.owner, ControlOwner::Local) {
+        if !matches!(self.owner, ControlOwner::Local) || self.local_monitors.is_empty() {
             return EdgeAction::None;
         }
 
-        let lb = self.local_bounds;
+        // Find the local monitor currently containing (or closest to) the cursor
+        let current_idx = self
+            .local_monitors
+            .iter()
+            .position(|m| m.contains(x, y))
+            .unwrap_or_else(|| {
+                let mut best_i = 0;
+                let mut best_d = f32::INFINITY;
+                for (i, m) in self.local_monitors.iter().enumerate() {
+                    let (cx, cy) = m.clamp_point(x, y);
+                    let d = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+                    if d < best_d {
+                        best_d = d;
+                        best_i = i;
+                    }
+                }
+                best_i
+            });
+
+        let lb = self.local_monitors[current_idx];
         let tol = self.adjacency_tolerance_px;
 
         let edge = if x <= lb.x + self.edge_threshold_px {
@@ -188,50 +438,57 @@ impl EdgeStateMachine {
             return EdgeAction::None;
         };
 
-        for node in &self.remote_nodes {
-            let rb = node.bounds();
-            let matched_ratio = match edge {
-                Edge::Right => {
-                    if (rb.x - lb.right()).abs() <= tol && y >= rb.y && y <= rb.bottom() {
-                        Some(((y - rb.y) / rb.height).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-                Edge::Left => {
-                    if (rb.right() - lb.x).abs() <= tol && y >= rb.y && y <= rb.bottom() {
-                        Some(((y - rb.y) / rb.height).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-                Edge::Bottom => {
-                    if (rb.y - lb.bottom()).abs() <= tol && x >= rb.x && x <= rb.right() {
-                        Some(((x - rb.x) / rb.width).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-                Edge::Top => {
-                    if (rb.bottom() - lb.y).abs() <= tol && x >= rb.x && x <= rb.right() {
-                        Some(((x - rb.x) / rb.width).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    }
-                }
-            };
+        // Do not trigger remote hop on an internal seam between two local monitors
+        if self.has_adjacent_local_monitor(current_idx, edge, x, y) {
+            return EdgeAction::None;
+        }
 
-            if let Some(ratio) = matched_ratio {
-                self.owner = ControlOwner::Remote {
-                    peer_id: node.device_id.clone(),
-                    entered_via: edge,
+        for node in &self.remote_nodes {
+            let group_bounds = node.bounds();
+            for rb in node.monitor_bounds() {
+                let matched_ratio = match edge {
+                    Edge::Right => {
+                        if (rb.x - lb.right()).abs() <= tol && y >= rb.y && y <= rb.bottom() {
+                            Some(((y - group_bounds.y) / group_bounds.height).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        }
+                    }
+                    Edge::Left => {
+                        if (rb.right() - lb.x).abs() <= tol && y >= rb.y && y <= rb.bottom() {
+                            Some(((y - group_bounds.y) / group_bounds.height).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        }
+                    }
+                    Edge::Bottom => {
+                        if (rb.y - lb.bottom()).abs() <= tol && x >= rb.x && x <= rb.right() {
+                            Some(((x - group_bounds.x) / group_bounds.width).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        }
+                    }
+                    Edge::Top => {
+                        if (rb.bottom() - lb.y).abs() <= tol && x >= rb.x && x <= rb.right() {
+                            Some(((x - group_bounds.x) / group_bounds.width).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        }
+                    }
                 };
-                self.last_heartbeat = Instant::now();
-                return EdgeAction::SwitchToRemote {
-                    peer_id: node.device_id.clone(),
-                    remote_entry_edge: edge.opposite(),
-                    ratio,
-                };
+
+                if let Some(ratio) = matched_ratio {
+                    self.owner = ControlOwner::Remote {
+                        peer_id: node.device_id.clone(),
+                        entered_via: edge,
+                    };
+                    self.last_heartbeat = Instant::now();
+                    return EdgeAction::SwitchToRemote {
+                        peer_id: node.device_id.clone(),
+                        remote_entry_edge: edge.opposite(),
+                        ratio,
+                    };
+                }
             }
         }
 
@@ -276,8 +533,6 @@ mod tests {
 
     #[test]
     fn offset_screen_only_switches_within_shared_overlap() {
-        // Local Mac: 1728x1117 at (0, 0)
-        // Remote Windows PC: 2560x1440 placed on the right, shifted down by +500px
         let mut sm = EdgeStateMachine::new(ScreenBounds {
             x: 0.0,
             y: 0.0,
@@ -293,12 +548,11 @@ mod tests {
             y: 500.0,
             width: 2560.0,
             height: 1440.0,
+            monitors: vec![],
         }]);
 
-        // Right edge at y = 200 is ABOVE the Windows screen (starts at y = 500) -> no switch
         assert_eq!(sm.on_local_cursor(1727.0, 200.0), EdgeAction::None);
 
-        // Right edge at y = 860 is inside Windows screen (360 / 1440 = 0.25) -> switches cleanly
         let action = sm.on_local_cursor(1727.0, 860.0);
         assert_eq!(
             action,
@@ -309,7 +563,6 @@ mod tests {
             }
         );
 
-        // Emergency escape returns control immediately
         let esc = sm.on_key_check_escape(
             true,
             Modifiers {
@@ -327,22 +580,80 @@ mod tests {
     }
 
     #[test]
-    fn snap_keeps_dragged_screen_flush_with_freeform_offset() {
-        let anchor = ScreenBounds {
+    fn internal_seam_between_two_local_monitors_does_not_hop() {
+        let mut sm = EdgeStateMachine::new(ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 1080.0,
+        });
+        sm.set_local_monitors(vec![
+            ScreenBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            ScreenBounds {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        ]);
+        sm.set_remote_nodes(vec![ScreenNode {
+            device_id: "mac".into(),
+            device_name: "MacBook".into(),
+            platform: PlatformKind::MacOS,
+            is_local: false,
+            x: 3840.0,
+            y: 0.0,
+            width: 1728.0,
+            height: 1117.0,
+            monitors: vec![],
+        }]);
+
+        // Crossing internal seam at x = 1919.0 must NOT hop
+        assert_eq!(sm.on_local_cursor(1919.0, 500.0), EdgeAction::None);
+
+        // Crossing outer right edge of Monitor 2 at x = 3839.0 MUST hop to Mac
+        assert!(matches!(
+            sm.on_local_cursor(3839.0, 500.0),
+            EdgeAction::SwitchToRemote { peer_id, .. } if peer_id == "mac"
+        ));
+    }
+
+    #[test]
+    fn snap_multi_monitor_group_keeps_flush_without_overlap() {
+        let anchor = vec![ScreenBounds {
             x: 0.0,
             y: 0.0,
             width: 1728.0,
             height: 1117.0,
-        };
-        let dragged = ScreenBounds {
+        }];
+        let moving_group = ScreenBounds {
             x: 1850.0,
-            y: 320.0,
-            width: 2560.0,
-            height: 1440.0,
+            y: 120.0,
+            width: 3840.0,
+            height: 1080.0,
         };
-        let (sx, sy) = snap_to_anchor(&dragged, &anchor);
+        let moving_monitors = vec![
+            ScreenBounds {
+                x: 1850.0,
+                y: 120.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            ScreenBounds {
+                x: 3770.0,
+                y: 120.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        ];
+        let (sx, sy) = snap_to_anchor_multi(&moving_group, &moving_monitors, &anchor);
         assert_eq!(sx, 1728.0);
-        assert_eq!(sy, 320.0);
+        assert_eq!(sy, 120.0);
     }
 
     #[test]
@@ -362,6 +673,7 @@ mod tests {
             y: 0.0,
             width: 1920.0,
             height: 1080.0,
+            monitors: vec![],
         }]);
         sm.on_local_cursor(0.0, 450.0);
 
