@@ -14,7 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, ShowCursor, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
@@ -138,15 +138,16 @@ impl PlatformBackend for WindowsBackend {
             .map_err(|e| PlatformError::Api(e.to_string()))
     }
 
-    fn set_cursor_visible(&self, visible: bool) -> Result<(), PlatformError> {
-        unsafe {
-            ShowCursor(visible);
-        }
+    fn set_cursor_visible(&self, _visible: bool) -> Result<(), PlatformError> {
+        // Never call Win32 `ShowCursor` here: it is process-local and reference-counted,
+        // which hides the cursor only when hovering over Pliw Hop's own window.
         Ok(())
     }
 
-    fn set_cursor_locked(&self, locked: bool) -> Result<(), PlatformError> {
-        self.set_cursor_visible(!locked)
+    fn set_cursor_locked(&self, _locked: bool) -> Result<(), PlatformError> {
+        // Remote cursor locking on Windows is enforced globally by `WH_MOUSE_LL`
+        // returning `LRESULT(1)` in `windows/capture.rs`.
+        Ok(())
     }
 
     fn inject_mouse_move(&self, x: f32, y: f32) -> Result<(), PlatformError> {

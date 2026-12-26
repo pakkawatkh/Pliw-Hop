@@ -11,7 +11,8 @@ pub use discovery::{
 pub use keymap::translate_keycode;
 pub use pairing::{generate_pin, hash_pin, verify_pin, PairingState};
 pub use topology::{
-    clamp_point_in_monitors, normalize_monitors, snap_to_anchor, snap_to_anchor_multi,
+    apply_layout_sync_delta, check_return_to_peer, clamp_point_in_monitors,
+    compute_layout_sync_delta, normalize_monitors, snap_to_anchor, snap_to_anchor_multi,
     union_bounds, ControlOwner, EdgeAction, EdgeStateMachine, ScreenBounds, ScreenNode,
 };
 pub use transfer::{sha256_hex, FileTransferReceiver, FileTransferSender, CHUNK_SIZE};

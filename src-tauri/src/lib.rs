@@ -11,8 +11,8 @@ use pliw_hop_protocol::{MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use session::{
     build_connected_remote_nodes, connect_by_address, connect_to_peer, ensure_capture_started,
-    spawn_auto_reconnect_loop, spawn_tcp_server, sync_edge_nodes, trigger_test_hop, AppState,
-    SharedState,
+    send_layout_sync, spawn_auto_reconnect_loop, spawn_tcp_server, sync_edge_nodes,
+    trigger_test_hop, AppState, SharedState,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -307,9 +307,10 @@ fn set_screen_position(
         .unwrap_or_else(|| vec![moving_group]);
 
     let snapped = snap_to_anchor_multi(&moving_group, &moving_monitors, &anchor_monitors);
-    guard.peer_positions.insert(device_id, snapped);
+    guard.peer_positions.insert(device_id.clone(), snapped);
     sync_edge_nodes(&mut guard);
     guard.persist();
+    send_layout_sync(&guard, &device_id);
     Ok(snapped)
 }
 

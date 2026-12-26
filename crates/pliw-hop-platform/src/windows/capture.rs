@@ -1,15 +1,15 @@
 use crate::{CaptureDecision, CapturedEvent, PlatformError};
 use pliw_hop_protocol::{Modifiers, MouseButton};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, SetWindowsHookExW,
+    TranslateMessage, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 type CaptureHandler = Box<dyn FnMut(CapturedEvent) -> CaptureDecision + Send>;
@@ -46,9 +46,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     WM_MOUSEMOVE => {
                         let x = info.pt.x;
                         let y = info.pt.y;
-                        let (dx, dy) = match state.last_pos {
-                            Some((lx, ly)) => ((x - lx) as f32, (y - ly) as f32),
-                            None => (0.0, 0.0),
+                        let mut cur = POINT::default();
+                        let (dx, dy) = if GetCursorPos(&mut cur).is_ok() {
+                            ((x - cur.x) as f32, (y - cur.y) as f32)
+                        } else {
+                            match state.last_pos {
+                                Some((lx, ly)) => ((x - lx) as f32, (y - ly) as f32),
+                                None => (0.0, 0.0),
+                            }
                         };
                         next_pos = Some((x, y));
                         Some(CapturedEvent::MouseMove {

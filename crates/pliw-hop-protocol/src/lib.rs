@@ -116,6 +116,10 @@ pub enum Frame {
         to_edge: Edge,
         ratio: f32,
     },
+    LayoutSync {
+        dx: f32,
+        dy: f32,
+    },
     MouseMoveDelta {
         dx: f32,
         dy: f32,
@@ -223,6 +227,10 @@ mod tests {
             Frame::EnterScreen {
                 from_edge: Edge::Left,
                 ratio: 0.42,
+            },
+            Frame::LayoutSync {
+                dx: -1728.0,
+                dy: 24.0,
             },
             Frame::MouseMoveDelta { dx: 12.5, dy: -3.25 },
             Frame::KeyEvent {

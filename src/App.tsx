@@ -216,7 +216,7 @@ export function App() {
     refresh();
     const timer = window.setInterval(() => {
       refresh();
-    }, 2500);
+    }, 1200);
     return () => window.clearInterval(timer);
   }, []);
 

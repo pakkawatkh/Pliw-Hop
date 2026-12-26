@@ -1,6 +1,7 @@
 use crate::config::{save_config, KnownPeer, PersistedConfig};
 use pliw_hop_core::{
-    clamp_point_in_monitors, hash_pin, normalize_monitors, read_frame, sha256_hex,
+    apply_layout_sync_delta, check_return_to_peer, clamp_point_in_monitors,
+    compute_layout_sync_delta, hash_pin, normalize_monitors, read_frame, sha256_hex,
     translate_keycode, union_bounds, write_frame, ControlOwner, DiscoveryService, EdgeAction,
     EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
 };
@@ -143,6 +144,20 @@ pub fn sync_edge_nodes(guard: &mut AppState) {
     guard.edge_sm.set_local_monitors(local_mons);
     let nodes = build_connected_remote_nodes(guard);
     guard.edge_sm.set_remote_nodes(nodes);
+}
+
+pub fn send_layout_sync(guard: &AppState, peer_id: &str) {
+    let (Some(&peer_pos), Some(session)) = (
+        guard.peer_positions.get(peer_id),
+        guard.sessions.get(peer_id),
+    ) else {
+        return;
+    };
+    let (dx, dy) = compute_layout_sync_delta(
+        (guard.local_bounds.x, guard.local_bounds.y),
+        peer_pos,
+    );
+    let _ = session.tx.send(Frame::LayoutSync { dx, dy });
 }
 
 fn maybe_send_clipboard(guard: &mut AppState, tx: &mpsc::UnboundedSender<Frame>) {
@@ -480,7 +495,16 @@ async fn handle_incoming_connection(
         .await
         .map_err(|e| e.to_string())?;
 
-    register_and_run_session(state, peer_id, peer_name, peer_platform, peer_monitors, stream).await
+    register_and_run_session(
+        state,
+        peer_id,
+        peer_name,
+        peer_platform,
+        peer_monitors,
+        stream,
+        false,
+    )
+    .await
 }
 
 pub async fn connect_to_peer(
@@ -642,6 +666,7 @@ pub async fn connect_by_address(
             peer_platform,
             peer_monitors,
             stream,
+            true,
         )
         .await;
     });
@@ -656,12 +681,14 @@ async fn register_and_run_session(
     peer_platform: PlatformKind,
     peer_monitors: Vec<MonitorInfo>,
     stream: TcpStream,
+    is_initiator: bool,
 ) -> Result<(), String> {
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
+        let (_, peer_w, peer_h) = normalize_monitors(&peer_monitors);
         guard.sessions.insert(
             peer_id.clone(),
             PeerSession {
@@ -672,6 +699,19 @@ async fn register_and_run_session(
             },
         );
         sync_edge_nodes(&mut guard);
+        if is_initiator {
+            if !guard.peer_positions.contains_key(&peer_id) {
+                let default_pos = (
+                    guard.local_bounds.right().round(),
+                    (guard.local_bounds.y + (guard.local_bounds.height - peer_h) * 0.5).round(),
+                );
+                let _ = peer_w;
+                guard.peer_positions.insert(peer_id.clone(), default_pos);
+                sync_edge_nodes(&mut guard);
+                guard.persist();
+            }
+            send_layout_sync(&guard, &peer_id);
+        }
         guard.sharing_enabled = true;
     }
 
@@ -733,9 +773,14 @@ async fn register_and_run_session(
                 let _ = backend.inject_mouse_move(remote_cursor.0, remote_cursor.1);
             }
             Frame::MouseMoveDelta { dx, dy } => {
-                let (bounds, monitors) = state
+                let (bounds, monitors, peer_node) = state
                     .lock()
-                    .map(|g| (g.local_bounds, g.local_monitor_bounds()))
+                    .map(|g| {
+                        let node = build_connected_remote_nodes(&g)
+                            .into_iter()
+                            .find(|n| n.device_id == peer_id);
+                        (g.local_bounds, g.local_monitor_bounds(), node)
+                    })
                     .unwrap_or_else(|_| {
                         let fb = ScreenBounds {
                             x: 0.0,
@@ -743,7 +788,7 @@ async fn register_and_run_session(
                             width: 1920.0,
                             height: 1080.0,
                         };
-                        (fb, vec![fb])
+                        (fb, vec![fb], None)
                     });
                 let nx = remote_cursor.0 + dx;
                 let ny = remote_cursor.1 + dy;
@@ -752,35 +797,30 @@ async fn register_and_run_session(
                     .map(|t| t.elapsed() >= Duration::from_millis(250))
                     .unwrap_or(true);
 
-                let should_return = cooldown_elapsed
-                    && match entry_edge {
-                        Some(Edge::Left) => nx < bounds.x,
-                        Some(Edge::Right) => nx > bounds.right() - 1.0,
-                        Some(Edge::Top) => ny < bounds.y,
-                        Some(Edge::Bottom) => ny > bounds.bottom() - 1.0,
-                        None => false,
-                    };
+                let return_hit = if cooldown_elapsed {
+                    check_return_to_peer(
+                        &monitors,
+                        peer_node.as_ref(),
+                        remote_cursor,
+                        (nx, ny),
+                        entry_edge,
+                        bounds,
+                    )
+                } else {
+                    None
+                };
 
-                if should_return {
-                    if let Some(edge) = entry_edge.take() {
-                        entered_at = None;
-                        if let Ok(mut guard) = state.lock() {
-                            guard.receiving_remote = false;
-                            maybe_send_clipboard(&mut guard, &tx);
-                        }
-                        let ratio = match edge {
-                            Edge::Left | Edge::Right => {
-                                ((ny - bounds.y) / bounds.height).clamp(0.0, 1.0)
-                            }
-                            Edge::Top | Edge::Bottom => {
-                                ((nx - bounds.x) / bounds.width).clamp(0.0, 1.0)
-                            }
-                        };
-                        let _ = tx.send(Frame::LeaveScreen {
-                            to_edge: edge,
-                            ratio,
-                        });
+                if let Some((edge, ratio)) = return_hit {
+                    entry_edge = None;
+                    entered_at = None;
+                    if let Ok(mut guard) = state.lock() {
+                        guard.receiving_remote = false;
+                        maybe_send_clipboard(&mut guard, &tx);
                     }
+                    let _ = tx.send(Frame::LeaveScreen {
+                        to_edge: edge,
+                        ratio,
+                    });
                 } else {
                     remote_cursor = clamp_point_in_monitors(&monitors, nx, ny);
                     let _ = backend.inject_mouse_move(remote_cursor.0, remote_cursor.1);
@@ -809,6 +849,20 @@ async fn register_and_run_session(
                     let (rx, ry) = clamp_point_in_monitors(&monitors, raw.0, raw.1);
                     let _ = backend.set_cursor_locked(false);
                     let _ = backend.warp_cursor(rx, ry);
+                }
+            }
+            Frame::LayoutSync { dx, dy } => {
+                if let Ok(mut guard) = state.lock() {
+                    let local_mons = guard.local_monitor_bounds();
+                    guard.local_bounds = union_bounds(&local_mons);
+                    let mirrored = apply_layout_sync_delta(
+                        (guard.local_bounds.x, guard.local_bounds.y),
+                        dx,
+                        dy,
+                    );
+                    guard.peer_positions.insert(peer_id.clone(), mirrored);
+                    sync_edge_nodes(&mut guard);
+                    guard.persist();
                 }
             }
             Frame::ClipboardText { text, sha256 } => {

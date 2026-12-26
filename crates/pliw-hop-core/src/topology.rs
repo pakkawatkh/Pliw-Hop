@@ -102,6 +102,165 @@ pub fn normalize_monitors(monitors: &[MonitorInfo]) -> (Vec<MonitorInfo>, f32, f
     (normalized, total_w, total_h)
 }
 
+/// Computes the relative layout vector `(dx, dy)` to send in `Frame::LayoutSync`
+/// when the sender (with local origin `sender_local`) places the peer at `peer_on_sender`.
+pub fn compute_layout_sync_delta(
+    sender_local: (f32, f32),
+    peer_on_sender: (f32, f32),
+) -> (f32, f32) {
+    (
+        sender_local.0 - peer_on_sender.0,
+        sender_local.1 - peer_on_sender.1,
+    )
+}
+
+/// Applies an incoming `Frame::LayoutSync { dx, dy }` on the receiver (with local origin
+/// `receiver_local`) to obtain the exact mirrored position of the sender.
+pub fn apply_layout_sync_delta(receiver_local: (f32, f32), dx: f32, dy: f32) -> (f32, f32) {
+    (
+        (receiver_local.0 + dx).round(),
+        (receiver_local.1 + dy).round(),
+    )
+}
+
+/// Checks whether a remote-controlled cursor moving from `prev` to `next` on the receiver's
+/// `local_monitors` has crossed out of all local monitors into an adjacent monitor of `peer_node`.
+/// Returns `Some((exit_edge_on_receiver, entry_ratio_on_peer_group))` when the cursor should return.
+pub fn check_return_to_peer(
+    local_monitors: &[ScreenBounds],
+    peer_node: Option<&ScreenNode>,
+    prev: (f32, f32),
+    next: (f32, f32),
+    fallback_edge: Option<Edge>,
+    local_union: ScreenBounds,
+) -> Option<(Edge, f32)> {
+    // Still inside any physical monitor of this machine -> keep moving across local monitors
+    if local_monitors.iter().any(|m| m.contains(next.0, next.1)) {
+        return None;
+    }
+
+    if let Some(peer) = peer_node {
+        let peer_group = peer.bounds();
+        let peer_mons = peer.monitor_bounds();
+        let tol = 12.0;
+
+        // Find the local monitor the cursor was just in (or closest to `prev`)
+        let lm = local_monitors
+            .iter()
+            .copied()
+            .find(|m| m.contains(prev.0, prev.1))
+            .or_else(|| {
+                local_monitors.iter().copied().min_by(|a, b| {
+                    let (ax, ay) = a.clamp_point(prev.0, prev.1);
+                    let (bx, by) = b.clamp_point(prev.0, prev.1);
+                    let da = (ax - prev.0).powi(2) + (ay - prev.1).powi(2);
+                    let db = (bx - prev.0).powi(2) + (by - prev.1).powi(2);
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            });
+
+        if let Some(lm) = lm {
+            let mut crossed_edges = Vec::with_capacity(2);
+            if next.0 < lm.x {
+                crossed_edges.push(Edge::Left);
+            } else if next.0 >= lm.right() {
+                crossed_edges.push(Edge::Right);
+            }
+            if next.1 < lm.y {
+                crossed_edges.push(Edge::Top);
+            } else if next.1 >= lm.bottom() {
+                crossed_edges.push(Edge::Bottom);
+            }
+
+            let mut any_peer_adjacent = false;
+            for pm in &peer_mons {
+                for lm_any in local_monitors {
+                    if (pm.right() - lm_any.x).abs() <= tol
+                        || (pm.x - lm_any.right()).abs() <= tol
+                        || (pm.bottom() - lm_any.y).abs() <= tol
+                        || (pm.y - lm_any.bottom()).abs() <= tol
+                    {
+                        any_peer_adjacent = true;
+                    }
+                }
+            }
+
+            for edge in crossed_edges {
+                for pm in &peer_mons {
+                    let hit_ratio = match edge {
+                        Edge::Left => {
+                            if (pm.right() - lm.x).abs() <= tol
+                                && next.1 >= pm.y
+                                && next.1 <= pm.bottom()
+                            {
+                                Some(((next.1 - peer_group.y) / peer_group.height).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            }
+                        }
+                        Edge::Right => {
+                            if (pm.x - lm.right()).abs() <= tol
+                                && next.1 >= pm.y
+                                && next.1 <= pm.bottom()
+                            {
+                                Some(((next.1 - peer_group.y) / peer_group.height).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            }
+                        }
+                        Edge::Top => {
+                            if (pm.bottom() - lm.y).abs() <= tol
+                                && next.0 >= pm.x
+                                && next.0 <= pm.right()
+                            {
+                                Some(((next.0 - peer_group.x) / peer_group.width).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            }
+                        }
+                        Edge::Bottom => {
+                            if (pm.y - lm.bottom()).abs() <= tol
+                                && next.0 >= pm.x
+                                && next.0 <= pm.right()
+                            {
+                                Some(((next.0 - peer_group.x) / peer_group.width).clamp(0.0, 1.0))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(ratio) = hit_ratio {
+                        return Some((edge, ratio));
+                    }
+                }
+            }
+
+            if any_peer_adjacent {
+                return None;
+            }
+        }
+    }
+
+    // Fallback when peer has no adjacent edge (e.g. manual Test Hop)
+    let edge = fallback_edge?;
+    let crossed = match edge {
+        Edge::Left => next.0 < local_union.x,
+        Edge::Right => next.0 > local_union.right() - 1.0,
+        Edge::Top => next.1 < local_union.y,
+        Edge::Bottom => next.1 > local_union.bottom() - 1.0,
+    };
+    if !crossed {
+        return None;
+    }
+    let ratio = match edge {
+        Edge::Left | Edge::Right => {
+            ((next.1 - local_union.y) / local_union.height).clamp(0.0, 1.0)
+        }
+        Edge::Top | Edge::Bottom => ((next.0 - local_union.x) / local_union.width).clamp(0.0, 1.0),
+    };
+    Some((edge, ratio))
+}
+
 /// Computes the bounding box of a set of monitor bounds.
 pub fn union_bounds(monitors: &[ScreenBounds]) -> ScreenBounds {
     if monitors.is_empty() {
@@ -654,6 +813,92 @@ mod tests {
         let (sx, sy) = snap_to_anchor_multi(&moving_group, &moving_monitors, &anchor);
         assert_eq!(sx, 1728.0);
         assert_eq!(sy, 120.0);
+    }
+
+    #[test]
+    fn layout_sync_mirrors_exact_relative_position_across_multi_monitor_origins() {
+        // Mac at (0, 0) places 2-monitor Windows (whose own local origin is -1920, 0) at (1728, 24)
+        let mac_local = (0.0, 0.0);
+        let win_on_mac = (1728.0, 24.0);
+        let (dx, dy) = compute_layout_sync_delta(mac_local, win_on_mac);
+        assert_eq!((dx, dy), (-1728.0, -24.0));
+
+        let win_local = (-1920.0, 0.0);
+        let mac_on_win = apply_layout_sync_delta(win_local, dx, dy);
+        // Mac (width 1728) sits at x = -3648, flush against Windows left monitor at x = -1920
+        assert_eq!(mac_on_win, (-3648.0, -24.0));
+
+        // Roundtrip back from Windows to Mac recovers the exact original position
+        let (dx_back, dy_back) = compute_layout_sync_delta(win_local, mac_on_win);
+        assert_eq!(apply_layout_sync_delta(mac_local, dx_back, dy_back), win_on_mac);
+    }
+
+    #[test]
+    fn return_to_peer_allows_crossing_between_two_windows_monitors_and_returns_at_exact_mac_edge() {
+        let win_monitors = vec![
+            ScreenBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            ScreenBounds {
+                x: 1920.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+        ];
+        let win_union = union_bounds(&win_monitors);
+        // Mac placed above Windows Monitor 2 (x = 1920..3648, y = -1117..0)
+        let mac_node = ScreenNode {
+            device_id: "mac".into(),
+            device_name: "MacBook".into(),
+            platform: PlatformKind::MacOS,
+            is_local: false,
+            x: 1920.0,
+            y: -1117.0,
+            width: 1728.0,
+            height: 1117.0,
+            monitors: vec![],
+        };
+
+        // Moving between Monitor 1 and Monitor 2 stays on Windows
+        assert_eq!(
+            check_return_to_peer(
+                &win_monitors,
+                Some(&mac_node),
+                (1910.0, 500.0),
+                (1930.0, 500.0),
+                Some(Edge::Top),
+                win_union
+            ),
+            None
+        );
+
+        // Hitting top of Monitor 1 (where Mac is NOT placed) does NOT return
+        assert_eq!(
+            check_return_to_peer(
+                &win_monitors,
+                Some(&mac_node),
+                (500.0, 5.0),
+                (500.0, -4.0),
+                Some(Edge::Top),
+                win_union
+            ),
+            None
+        );
+
+        // Crossing top of Monitor 2 at x = 2784 (midpoint of Mac: 1920 + 864) returns to Mac at ratio 0.5
+        let ret = check_return_to_peer(
+            &win_monitors,
+            Some(&mac_node),
+            (2784.0, 4.0),
+            (2784.0, -3.0),
+            Some(Edge::Top),
+            win_union,
+        );
+        assert_eq!(ret, Some((Edge::Top, 0.5)));
     }
 
     #[test]
