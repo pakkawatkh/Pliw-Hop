@@ -3,18 +3,19 @@ mod session;
 
 use config::{fallback_config_path, load_config, KnownPeer};
 use pliw_hop_core::{
-    normalize_monitors, snap_to_anchor_multi, union_bounds, ControlOwner, DiscoveredPeer,
-    DiscoveryService, EdgeStateMachine, PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
+    normalize_monitors, snap_to_anchor_multi, union_bounds, DiscoveredPeer, DiscoveryService,
+    PairingState, ScreenBounds, ScreenNode, DEFAULT_PORT,
 };
 use pliw_hop_platform::{create_backend, DisplayRect, PermissionStatus};
 use pliw_hop_protocol::{MonitorInfo, PlatformKind};
 use serde::{Deserialize, Serialize};
 use session::{
     build_connected_remote_nodes, connect_by_address, connect_to_peer, ensure_capture_started,
-    send_layout_sync, spawn_auto_reconnect_loop, spawn_tcp_server, sync_edge_nodes,
-    trigger_test_hop, AppState, SharedState,
+    send_layout_sync, spawn_auto_reconnect_loop, spawn_clipboard_worker, spawn_tcp_server,
+    sync_edge_nodes, trigger_test_hop, AppState, FastInputState, SharedState,
 };
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton as TrayMouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -66,7 +67,7 @@ fn build_all_screens(guard: &AppState) -> Vec<ScreenNode> {
 
 #[tauri::command]
 fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    // Query OS displays & permissions OUTSIDE AppState mutex so nothing ever blocks input/network
     let backend = create_backend();
     let permissions = backend.check_permissions();
     let local_monitors = backend.list_displays().unwrap_or_else(|_| {
@@ -80,8 +81,12 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
             is_primary: true,
         }]
     });
-    guard.local_monitors = local_monitors.clone();
-    sync_edge_nodes(&mut guard);
+
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if guard.local_monitors != local_monitors {
+        guard.local_monitors = local_monitors.clone();
+        sync_edge_nodes(&mut guard);
+    }
 
     let primary_display = Some(DisplayRect {
         x: guard.local_bounds.x,
@@ -101,10 +106,7 @@ fn get_snapshot(state: State<'_, SharedState>) -> Result<AppSnapshot, String> {
     let trusted_peer_ids: Vec<String> = guard.pairing.trusted_peers.iter().cloned().collect();
     let connected_peer_ids: Vec<String> = guard.sessions.keys().cloned().collect();
     let screens = build_all_screens(&guard);
-    let control_owner = match guard.edge_sm.owner() {
-        ControlOwner::Local => "local".to_string(),
-        ControlOwner::Remote { peer_id, .. } => format!("remote:{peer_id}"),
-    };
+    let control_owner = guard.fast.owner_label();
 
     Ok(AppSnapshot {
         device_id: guard.device_id.clone(),
@@ -146,6 +148,11 @@ fn toggle_sharing(state: State<'_, SharedState>, enabled: bool) -> Result<bool, 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         guard.sharing_enabled = enabled;
+        if !enabled {
+            guard.fast.return_to_local();
+            let backend = create_backend();
+            let _ = backend.set_cursor_locked(false);
+        }
         sync_edge_nodes(&mut guard);
     }
     if enabled {
@@ -158,6 +165,7 @@ fn toggle_sharing(state: State<'_, SharedState>, enabled: bool) -> Result<bool, 
 fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.swap_cmd_ctrl = swap;
+    guard.fast.swap_cmd_ctrl.store(swap, Ordering::Relaxed);
     guard.persist();
     Ok(guard.swap_cmd_ctrl)
 }
@@ -166,6 +174,7 @@ fn set_swap_cmd_ctrl(state: State<'_, SharedState>, swap: bool) -> Result<bool, 
 fn set_sync_clipboard(state: State<'_, SharedState>, enabled: bool) -> Result<bool, String> {
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.sync_clipboard = enabled;
+    guard.fast.sync_clipboard.store(enabled, Ordering::Relaxed);
     guard.persist();
     Ok(guard.sync_clipboard)
 }
@@ -222,7 +231,7 @@ fn disconnect_peer(state: State<'_, SharedState>, device_id: String) -> Result<(
     let mut guard = state.lock().map_err(|e| e.to_string())?;
     guard.manually_disconnected.insert(device_id.clone());
     guard.sessions.remove(&device_id);
-    guard.edge_sm.return_to_local();
+    guard.fast.return_to_local();
     guard.receiving_remote = false;
     sync_edge_nodes(&mut guard);
     let backend = create_backend();
@@ -238,7 +247,7 @@ fn forget_peer(state: State<'_, SharedState>, device_id: String) -> Result<(), S
     guard.known_peers.remove(&device_id);
     guard.peer_positions.remove(&device_id);
     guard.pairing.untrust_peer(&device_id);
-    guard.edge_sm.return_to_local();
+    guard.fast.return_to_local();
     guard.receiving_remote = false;
     sync_edge_nodes(&mut guard);
     guard.persist();
@@ -376,8 +385,13 @@ pub fn run() {
         trusted_peers,
     };
 
-    let mut edge_sm = EdgeStateMachine::new(local_bounds);
-    edge_sm.set_local_monitors(local_monitor_bounds);
+    let fast = Arc::new(FastInputState::new(
+        local_bounds,
+        local_monitor_bounds,
+        cfg.swap_cmd_ctrl,
+        cfg.sync_clipboard,
+    ));
+    let clip_worker_tx = spawn_clipboard_worker(Arc::clone(&fast));
 
     let shared_state: SharedState = Arc::new(Mutex::new(AppState {
         config_path,
@@ -394,7 +408,8 @@ pub fn run() {
         manually_disconnected: HashSet::new(),
         discovery,
         sessions: std::collections::HashMap::new(),
-        edge_sm,
+        fast,
+        clip_worker_tx,
         local_bounds,
         local_monitors,
         capture_started: false,
@@ -445,6 +460,8 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        let backend = create_backend();
+                        let _ = backend.set_cursor_locked(false);
                         app.exit(0);
                     }
                     _ => {}

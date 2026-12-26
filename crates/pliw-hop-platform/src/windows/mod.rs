@@ -1,24 +1,42 @@
 pub mod capture;
 
 use crate::{DisplayRect, PermissionStatus, PlatformBackend, PlatformError};
+use capture::PLIW_EXTRA_INFO;
 use pliw_hop_protocol::{MonitorInfo, MouseButton, PlatformKind};
 use std::mem::size_of;
+use std::sync::Once;
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetSystemMetrics, SetCursorPos, SetProcessDPIAware, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+#[link(name = "user32")]
+extern "system" {
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+}
+
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 const MONITORINFOF_PRIMARY: u32 = 1;
+
+static DPI_ONCE: Once = Once::new();
+
+pub(crate) fn ensure_dpi_aware() {
+    DPI_ONCE.call_once(|| unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDPIAware();
+        }
+    });
+}
 
 unsafe extern "system" fn enum_monitor_proc(
     hmon: HMONITOR,
@@ -58,6 +76,7 @@ pub struct WindowsBackend;
 
 impl WindowsBackend {
     pub fn new() -> Self {
+        ensure_dpi_aware();
         Self
     }
 
@@ -68,6 +87,21 @@ impl WindowsBackend {
         } else {
             Err(PlatformError::Api("SendInput failed".into()))
         }
+    }
+
+    fn normalize_virtual_coords(x: f32, y: f32) -> (i32, i32) {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f32;
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f32;
+        let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(2) as f32;
+        let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }).max(2) as f32;
+
+        let nx = (((x - vx) * 65535.0) / (vw - 1.0))
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        let ny = (((y - vy) * 65535.0) / (vh - 1.0))
+            .round()
+            .clamp(0.0, 65535.0) as i32;
+        (nx, ny)
     }
 }
 
@@ -134,7 +168,10 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn warp_cursor(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        unsafe { SetCursorPos(x as i32, y as i32) }
+        if self.inject_mouse_move(x, y).is_ok() {
+            return Ok(());
+        }
+        unsafe { SetCursorPos(x.round() as i32, y.round() as i32) }
             .map_err(|e| PlatformError::Api(e.to_string()))
     }
 
@@ -151,7 +188,20 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn inject_mouse_move(&self, x: f32, y: f32) -> Result<(), PlatformError> {
-        self.warp_cursor(x, y)
+        let (dx, dy) = Self::normalize_virtual_coords(x, y);
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwExtraInfo: PLIW_EXTRA_INFO,
+                    ..Default::default()
+                },
+            },
+        };
+        Self::send_input(input)
     }
 
     fn inject_mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), PlatformError> {
@@ -168,6 +218,7 @@ impl PlatformBackend for WindowsBackend {
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
                     dwFlags: flags,
+                    dwExtraInfo: PLIW_EXTRA_INFO,
                     ..Default::default()
                 },
             },
@@ -181,8 +232,9 @@ impl PlatformBackend for WindowsBackend {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
-                        mouseData: (dy as i32) as u32,
+                        mouseData: (dy.round() as i32) as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
+                        dwExtraInfo: PLIW_EXTRA_INFO,
                         ..Default::default()
                     },
                 },
@@ -194,8 +246,9 @@ impl PlatformBackend for WindowsBackend {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
-                        mouseData: (dx as i32) as u32,
+                        mouseData: (dx.round() as i32) as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
+                        dwExtraInfo: PLIW_EXTRA_INFO,
                         ..Default::default()
                     },
                 },
@@ -217,6 +270,7 @@ impl PlatformBackend for WindowsBackend {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(keycode as u16),
                     dwFlags: flags,
+                    dwExtraInfo: PLIW_EXTRA_INFO,
                     ..Default::default()
                 },
             },

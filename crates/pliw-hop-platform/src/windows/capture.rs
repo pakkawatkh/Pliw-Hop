@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+pub const PLIW_EXTRA_INFO: usize = 0x504C_4957; // "PLIW"
+
 type CaptureHandler = Box<dyn FnMut(CapturedEvent) -> CaptureDecision + Send>;
 
 struct HookState {
@@ -34,8 +36,8 @@ fn current_modifiers() -> Modifiers {
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        // Ignore synthetic/injected mouse events (e.g., from SetCursorPos / SendInput)
-        if (info.flags & 0x01) != 0 {
+        // Fast lock-free filter: ignore Pliw Hop's own SendInput events and Win32 injected events
+        if info.dwExtraInfo == PLIW_EXTRA_INFO || (info.flags & 0x01) != 0 {
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
         if let Some(lock) = HOOK_STATE.get() {
@@ -111,8 +113,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        // Ignore synthetic/injected keyboard events (LLKHF_INJECTED = 0x10)
-        if (info.flags.0 & 0x10) != 0 {
+        // Ignore synthetic/injected keyboard events (Pliw Hop tag or LLKHF_INJECTED = 0x10)
+        if info.dwExtraInfo == PLIW_EXTRA_INFO || (info.flags.0 & 0x10) != 0 {
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
         if let Some(lock) = HOOK_STATE.get() {
@@ -140,6 +142,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 pub fn start_windows_capture(handler: CaptureHandler) -> Result<(), PlatformError> {
+    super::ensure_dpi_aware();
     let _ = HOOK_STATE.set(Mutex::new(HookState {
         handler,
         last_pos: None,
@@ -148,6 +151,7 @@ pub fn start_windows_capture(handler: CaptureHandler) -> Result<(), PlatformErro
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), PlatformError>>();
 
     std::thread::spawn(move || unsafe {
+        super::ensure_dpi_aware();
         let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
         let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
 

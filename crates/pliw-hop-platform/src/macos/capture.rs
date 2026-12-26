@@ -3,6 +3,8 @@ use pliw_hop_protocol::{Modifiers, MouseButton};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+pub const PLIW_EVENT_TAG: i64 = 0x504C_4957_484F_5031; // "PLIWHOP1"
+
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
 type CFMachPortRef = *mut c_void;
@@ -72,11 +74,13 @@ const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
-const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFFFFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFD;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 
@@ -104,8 +108,20 @@ extern "C" fn tap_callback(
     }
     let ctx = unsafe { &*(user_info as *const TapContext) };
 
-    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
         unsafe { CGEventTapEnable(ctx.tap_port, true) };
+        return event;
+    }
+
+    if event.is_null() {
+        return event;
+    }
+
+    // Fast lock-free filter: ignore synthetic events injected by Pliw Hop itself.
+    let tag = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+    if tag == PLIW_EVENT_TAG {
         return event;
     }
 
@@ -251,7 +267,8 @@ pub fn start_macos_capture(
         if tap.is_null() {
             unsafe { drop(Box::from_raw(ctx_ptr)) };
             let _ = tx.send(Err(PlatformError::PermissionDenied(
-                "CGEventTapCreate returned null — grant Accessibility & Input Monitoring permissions".into(),
+                "CGEventTapCreate returned null — grant Accessibility & Input Monitoring permissions"
+                    .into(),
             )));
             return;
         }
